@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>codeshare</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%237c5cff'/><path d='M12 10l-6 6 6 6M20 10l6 6-6 6' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+    <link rel="stylesheet" href="/build/main.css" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Join / waiting / denied -->
+    <main id="gate" class="gate">
+      <div class="gate-card">
+        <div class="brand brand-lg">
+          <span class="brand-mark">&lt;/&gt;</span>
+          <span>codeshare</span>
+        </div>
+
+        <form id="join-form" class="gate-step" onsubmit="return false">
+          <h1>Join the session</h1>
+          <p class="muted">The host will be asked to let you in.</p>
+          <label class="field">
+            <span>Your name</span>
+            <input id="name-input" autocomplete="nickname" maxlength="32" placeholder="e.g. Alex" required />
+          </label>
+          <button class="btn btn-primary" type="submit">Join</button>
+        </form>
+
+        <div id="waiting" class="gate-step" hidden>
+          <div class="spinner"></div>
+          <h1>Waiting for the host</h1>
+          <p class="muted">They'll see a prompt in their terminal to let you in.</p>
+        </div>
+
+        <div id="denied" class="gate-step" hidden>
+          <div class="gate-icon">✕</div>
+          <h1 id="denied-title">Couldn't join</h1>
+          <p id="denied-reason" class="muted"></p>
+          <button class="btn" onclick="location.reload()">Try again</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- Workspace -->
+    <div id="app" class="app" hidden>
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark">&lt;/&gt;</span><span>codeshare</span></div>
+        <div class="crumb"><span class="crumb-sep">/</span><span id="root-name"></span></div>
+        <div class="topbar-right">
+          <div id="people" class="people"></div>
+          <span id="role-badge" class="badge"></span>
+        </div>
+      </header>
+
+      <div id="banner" class="banner" hidden></div>
+
+      <div class="main">
+        <aside class="sidebar">
+          <div class="panel-title">Explorer</div>
+          <div id="tree" class="tree" role="tree"></div>
+        </aside>
+
+        <section class="workspace">
+          <div id="tabs" class="tabs"></div>
+          <div id="editor" class="editor">
+            <div id="empty" class="empty">
+              <div class="empty-mark">&lt;/&gt;</div>
+              <p>Pick a file from the explorer to start editing together.</p>
+            </div>
+          </div>
+          <div id="splitter" class="splitter" title="Drag to resize"></div>
+          <div id="terminal-panel" class="terminal-panel">
+            <div class="panel-title">
+              <span>Terminal</span>
+              <span id="term-mode" class="muted small"></span>
+            </div>
+            <div id="terminal" class="terminal"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div id="toasts" class="toasts"></div>
+    <script type="module" src="/build/main.js"></script>
+  </body>
+</html>

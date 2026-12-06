@@ -1,0 +1,474 @@
+// codeshare guest UI: file explorer, co-editing (CodeMirror + Yjs), shared terminal (xterm.js).
+
+import { EditorView, basicSetup } from "codemirror";
+import { EditorState, Compartment, type Extension } from "@codemirror/state";
+import { keymap } from "@codemirror/view";
+import { indentWithTab } from "@codemirror/commands";
+import { LanguageDescription } from "@codemirror/language";
+import { languages } from "@codemirror/language-data";
+import { oneDark } from "@codemirror/theme-one-dark";
+import * as Y from "yjs";
+import { yCollab } from "y-codemirror.next";
+import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate, removeAwarenessStates } from "y-protocols/awareness";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+
+type Role = "read" | "edit" | "full";
+interface Person { id: number; name: string; color: string; role: Role; isHost: boolean }
+interface OpenFile {
+  path: string;
+  doc: Y.Doc;
+  text: Y.Text;
+  awareness: Awareness;
+  undo: Y.UndoManager;
+  lang: Extension;
+  tab: HTMLElement;
+}
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+// ---------- state ----------
+
+const secret = location.hash.slice(1);
+let ws: WebSocket;
+let role: Role = "read";
+let me: Person;
+const files = new Map<string, OpenFile>();
+let activePath: string | null = null;
+let view: EditorView | null = null;
+const langCompartment = new Compartment();
+const expanded = new Set<string>([""]);
+let term: Terminal;
+let fit: FitAddon;
+
+const canEdit = () => role === "edit" || role === "full";
+
+// ---------- utils ----------
+
+function send(msg: unknown) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function toB64(u: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function fromB64(s: string): Uint8Array {
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function toast(msg: string, kind: "info" | "error" = "info") {
+  const t = el("div", `toast ${kind}`, msg);
+  $("toasts").append(t);
+  setTimeout(() => t.remove(), 3500);
+}
+
+const EXT_COLORS: Record<string, string> = {
+  ts: "#3178c6", tsx: "#3178c6", js: "#f7df1e", jsx: "#f7df1e", mjs: "#f7df1e", json: "#cbcb41",
+  py: "#3776ab", html: "#e34c26", css: "#563d7c", scss: "#c6538c", md: "#8b92a5", rs: "#dea584",
+  go: "#00add8", java: "#b07219", c: "#555555", cpp: "#f34b7d", h: "#555555", cs: "#178600",
+  rb: "#cc342d", php: "#4f5d95", sh: "#89e051", yml: "#cb171e", yaml: "#cb171e", toml: "#9c4221",
+};
+
+function fileIcon(name: string) {
+  const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+  const i = el("span", "icon");
+  i.style.background = EXT_COLORS[ext] ?? "#6b7280";
+  return i;
+}
+
+function initials(name: string) {
+  return name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
+}
+
+// ---------- gate ----------
+
+function showGate(step: "join-form" | "waiting" | "denied") {
+  for (const id of ["join-form", "waiting", "denied"]) $(id).hidden = id !== step;
+}
+
+function deny(title: string, reason: string) {
+  $("gate").hidden = false;
+  $("app").hidden = true;
+  $("denied-title").textContent = title;
+  $("denied-reason").textContent = reason;
+  showGate("denied");
+}
+
+const nameInput = $<HTMLInputElement>("name-input");
+nameInput.value = localStorage.getItem("codeshare-name") ?? "";
+if (!secret) deny("Missing invite", "This link is incomplete. Ask the host to send it again.");
+else nameInput.focus();
+
+$("join-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = nameInput.value.trim();
+  if (!name) return;
+  localStorage.setItem("codeshare-name", name);
+  connect(name);
+});
+document.body.dataset.ready = "1";
+
+// ---------- connection ----------
+
+function connect(name: string) {
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  let joined = false;
+  let denied = false;
+
+  ws.onopen = () => send({ t: "hello", secret, name });
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.t) {
+      case "waiting":
+        showGate("waiting");
+        break;
+      case "denied":
+        denied = true;
+        deny("Couldn't join", msg.reason ?? "The host declined your request.");
+        break;
+      case "welcome":
+        joined = true;
+        role = msg.role;
+        me = { ...msg.you, role: msg.role, isHost: msg.isHost };
+        startWorkspace(msg.rootName);
+        break;
+      case "people":
+        renderPeople(msg.people);
+        break;
+      case "term-output":
+        term?.write(msg.data);
+        break;
+      case "ls":
+        renderDir(msg.path, msg.entries);
+        break;
+      case "tree-changed":
+        for (const p of expanded) send({ t: "ls", path: p });
+        break;
+      case "doc-state":
+        onDocState(msg.path, fromB64(msg.update));
+        break;
+      case "doc-update": {
+        const f = files.get(msg.path);
+        if (f) Y.applyUpdate(f.doc, fromB64(msg.update), "remote");
+        break;
+      }
+      case "awareness": {
+        const f = files.get(msg.path);
+        if (f) applyAwarenessUpdate(f.awareness, fromB64(msg.update), "remote");
+        break;
+      }
+      case "peer-left":
+        // Drop cursors of whoever left instead of waiting for them to time out.
+        for (const f of files.values()) {
+          const stale = [...f.awareness.getStates().entries()]
+            .filter(([, s]) => s.user?.id === msg.id)
+            .map(([clientId]) => clientId);
+          if (stale.length) removeAwarenessStates(f.awareness, stale, "remote");
+        }
+        break;
+      case "open-error":
+        toast(`Can't open ${msg.path}: ${msg.message}`, "error");
+        break;
+    }
+  };
+
+  ws.onclose = (e) => {
+    if (denied) return;
+    if (!joined) {
+      deny("Couldn't connect", e.reason || "The session may have ended.");
+      return;
+    }
+    const banner = $("banner");
+    banner.textContent = `Disconnected${e.reason ? `: ${e.reason}` : ""}. Refresh to rejoin.`;
+    banner.hidden = false;
+    role = "read";
+    if (activePath) activate(activePath); // rebuild as read-only
+    term.options.disableStdin = true;
+  };
+}
+
+// ---------- workspace ----------
+
+function startWorkspace(rootName: string) {
+  $("gate").hidden = true;
+  $("app").hidden = false;
+  $("root-name").textContent = rootName;
+
+  const badge = $("role-badge");
+  badge.textContent = { full: "Full access", edit: "Can edit", read: "Read-only" }[role];
+  badge.className = `badge ${role}`;
+  $("term-mode").textContent = role === "full" ? "shared with everyone" : "view only";
+
+  startTerminal();
+  setupSplitter();
+  send({ t: "ls", path: "" });
+}
+
+function renderPeople(list: Person[]) {
+  const box = $("people");
+  box.replaceChildren(
+    ...list.map((p) => {
+      const a = el("div", `avatar${p.id === me.id ? " me" : ""}`, initials(p.name));
+      a.style.background = p.color;
+      a.title = `${p.name}${p.id === me.id ? " (you)" : ""}${p.isHost ? " · host" : ""} · ${p.role}`;
+      return a;
+    }),
+  );
+}
+
+// ---------- explorer ----------
+
+function dirContainer(path: string): HTMLElement | null {
+  return path === "" ? $("tree") : document.querySelector(`[data-children="${CSS.escape(path)}"]`);
+}
+
+function renderDir(dirPath: string, entries: { name: string; dir: boolean }[]) {
+  const box = dirContainer(dirPath);
+  if (!box) return;
+  const depth = dirPath === "" ? 0 : dirPath.split("/").length;
+
+  if (!entries.length) {
+    box.replaceChildren(el("div", "tree-empty", "empty"));
+    (box.firstChild as HTMLElement).style.paddingLeft = `${depth * 14 + 26}px`;
+    return;
+  }
+
+  box.replaceChildren(
+    ...entries.map(({ name, dir }) => {
+      const full = dirPath ? `${dirPath}/${name}` : name;
+      const wrap = el("div");
+      const row = el("div", "tree-row");
+      row.style.paddingLeft = `${depth * 14 + 6}px`;
+      row.dataset.path = full;
+      row.append(el("span", "chev", dir ? "▶" : ""), dir ? el("span", "icon folder") : fileIcon(name), el("span", "label", name));
+      wrap.append(row);
+
+      if (dir) {
+        const children = el("div");
+        children.dataset.children = full;
+        wrap.append(children);
+        if (expanded.has(full)) {
+          row.classList.add("open");
+          send({ t: "ls", path: full });
+        } else children.hidden = true;
+        row.onclick = () => {
+          const open = !expanded.has(full);
+          row.classList.toggle("open", open);
+          children.hidden = !open;
+          if (open) {
+            expanded.add(full);
+            send({ t: "ls", path: full });
+          } else expanded.delete(full);
+        };
+      } else {
+        if (full === activePath) row.classList.add("active");
+        row.onclick = () => openFile(full);
+      }
+      return wrap;
+    }),
+  );
+}
+
+function highlightActiveRow() {
+  document.querySelectorAll(".tree-row.active").forEach((r) => r.classList.remove("active"));
+  if (activePath) document.querySelector(`.tree-row[data-path="${CSS.escape(activePath)}"]`)?.classList.add("active");
+}
+
+// ---------- editor ----------
+
+function openFile(path: string) {
+  if (files.has(path)) return activate(path);
+  send({ t: "open", path });
+}
+
+function onDocState(path: string, update: Uint8Array) {
+  if (files.has(path)) return activate(path);
+
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, update, "remote");
+  const text = doc.getText("content");
+  doc.on("update", (u: Uint8Array, origin: unknown) => {
+    if (origin !== "remote") send({ t: "doc-update", path, update: toB64(u) });
+  });
+
+  const awareness = new Awareness(doc);
+  awareness.setLocalStateField("user", { id: me.id, name: me.name, color: me.color, colorLight: `${me.color}33` });
+  awareness.on("update", ({ added, updated, removed }: Record<string, number[]>, origin: unknown) => {
+    if (origin === "remote") return;
+    const changed = added.concat(updated, removed);
+    send({ t: "awareness", path, update: toB64(encodeAwarenessUpdate(awareness, changed)) });
+  });
+
+  const name = path.split("/").pop()!;
+  const tab = el("div", "tab");
+  const close = el("span", "tab-close", "×");
+  close.title = "Close";
+  close.onclick = (e) => {
+    e.stopPropagation();
+    closeFile(path);
+  };
+  tab.append(fileIcon(name), el("span", "", name), close);
+  tab.title = path;
+  tab.onclick = () => activate(path);
+  tab.onauxclick = (e) => e.button === 1 && closeFile(path);
+  $("tabs").append(tab);
+
+  const file: OpenFile = { path, doc, text, awareness, undo: new Y.UndoManager(text), lang: [], tab };
+  files.set(path, file);
+
+  LanguageDescription.matchFilename(languages, name)
+    ?.load()
+    .then((support) => {
+      file.lang = support;
+      if (activePath === path) view?.dispatch({ effects: langCompartment.reconfigure(support) });
+    })
+    .catch(() => {});
+
+  activate(path);
+}
+
+const editorTheme = EditorView.theme({
+  "&": { backgroundColor: "#0d0f14" },
+  ".cm-gutters": { backgroundColor: "#0d0f14" },
+  ".cm-activeLine": { backgroundColor: "#ffffff08" },
+  ".cm-activeLineGutter": { backgroundColor: "#ffffff08" },
+});
+
+function buildState(file: OpenFile) {
+  // A fresh state per activation: inactive tabs keep receiving updates in their Y.Doc,
+  // so the CodeMirror doc is always rebuilt from the current Y.Text.
+  return EditorState.create({
+    doc: file.text.toString(),
+    extensions: [
+      basicSetup,
+      keymap.of([indentWithTab]),
+      oneDark,
+      editorTheme,
+      langCompartment.of(file.lang),
+      EditorState.readOnly.of(!canEdit()),
+      EditorView.editable.of(canEdit()),
+      yCollab(file.text, file.awareness, { undoManager: file.undo }),
+    ],
+  });
+}
+
+function activate(path: string) {
+  const file = files.get(path);
+  if (!file) return;
+  activePath = path;
+  for (const f of files.values()) f.tab.classList.toggle("active", f === file);
+  $("empty").hidden = true;
+  if (view) view.setState(buildState(file));
+  else view = new EditorView({ state: buildState(file), parent: $("editor") });
+  view.focus();
+  file.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  highlightActiveRow();
+}
+
+function closeFile(path: string) {
+  const file = files.get(path);
+  if (!file) return;
+  send({ t: "close", path });
+  removeAwarenessStates(file.awareness, [file.doc.clientID], "local");
+  file.awareness.destroy();
+  file.undo.destroy();
+  file.doc.destroy();
+  file.tab.remove();
+  files.delete(path);
+
+  if (activePath === path) {
+    const next = [...files.keys()].pop();
+    if (next) activate(next);
+    else {
+      activePath = null;
+      view?.destroy();
+      view = null;
+      $("empty").hidden = false;
+      highlightActiveRow();
+    }
+  }
+}
+
+// ---------- terminal ----------
+
+function startTerminal() {
+  term = new Terminal({
+    fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
+    fontSize: 13,
+    lineHeight: 1.2,
+    cursorBlink: role === "full",
+    disableStdin: role !== "full",
+    allowTransparency: true,
+    scrollback: 5000,
+    theme: {
+      background: "#13161d",
+      foreground: "#e6e8ee",
+      cursor: "#7c5cff",
+      selectionBackground: "#7c5cff55",
+      black: "#1f2330", brightBlack: "#5c6370",
+      red: "#f43f5e", brightRed: "#fb7185",
+      green: "#22c55e", brightGreen: "#4ade80",
+      yellow: "#eab308", brightYellow: "#facc15",
+      blue: "#3b82f6", brightBlue: "#60a5fa",
+      magenta: "#a855f7", brightMagenta: "#c084fc",
+      cyan: "#14b8a6", brightCyan: "#2dd4bf",
+      white: "#e6e8ee", brightWhite: "#ffffff",
+    },
+  });
+  fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open($("terminal"));
+  term.onData((data) => role === "full" && send({ t: "term-input", data }));
+  fitTerminal();
+  new ResizeObserver(() => fitTerminal()).observe($("terminal"));
+}
+
+let resizeTimer: number | undefined;
+function fitTerminal() {
+  try {
+    fit.fit();
+  } catch {
+    return;
+  }
+  clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    if (role === "full") send({ t: "term-resize", cols: term.cols, rows: term.rows });
+  }, 100);
+}
+
+function setupSplitter() {
+  const splitter = $("splitter");
+  const panel = $("terminal-panel");
+  splitter.addEventListener("pointerdown", (e) => {
+    splitter.setPointerCapture(e.pointerId);
+    splitter.classList.add("dragging");
+    const startY = e.clientY;
+    const startH = panel.offsetHeight;
+    const move = (ev: PointerEvent) => {
+      const max = window.innerHeight - 200;
+      panel.style.height = `${Math.max(80, Math.min(max, startH - (ev.clientY - startY)))}px`;
+    };
+    const up = () => {
+      splitter.classList.remove("dragging");
+      splitter.removeEventListener("pointermove", move);
+      splitter.removeEventListener("pointerup", up);
+    };
+    splitter.addEventListener("pointermove", move);
+    splitter.addEventListener("pointerup", up);
+  });
+}
