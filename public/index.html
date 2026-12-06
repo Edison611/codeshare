@@ -62,7 +62,13 @@
         </aside>
 
         <section class="workspace">
-          <div id="tabs" class="tabs"></div>
+          <div class="tabbar">
+            <div id="tabs" class="tabs"></div>
+            <div id="run-actions" class="run-actions" hidden>
+              <button id="stop-btn" class="btn btn-sm btn-stop" title="Stop the running program (Ctrl+C in the terminal)" hidden>■ Stop</button>
+              <button id="run-btn" class="btn btn-sm btn-run" title="Run this file in the shared terminal (Ctrl+Enter)">▶ Run</button>
+            </div>
+          </div>
           <div id="editor" class="editor">
             <div id="empty" class="empty">
               <div class="empty-mark">&lt;/&gt;</div>

@@ -231,15 +231,30 @@ html, body {
 
 .workspace { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 
-.tabs {
+.tabbar {
   height: 38px;
   flex: none;
   display: flex;
-  overflow-x: auto;
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
+}
+.tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  overflow-x: auto;
   scrollbar-width: none;
 }
+.run-actions { display: flex; align-items: center; gap: 6px; padding: 0 10px; flex: none; }
+.btn-sm { padding: 4px 12px; font-size: 12px; border-radius: 6px; }
+.btn-run { background: #16a34a; border-color: transparent; color: white; }
+.btn-run:hover { background: #22c55e; }
+.btn-stop { background: #dc2626; border-color: transparent; color: white; }
+.btn-stop:hover { background: #ef4444; }
+.btn-stop:disabled:hover { background: #dc2626; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn:disabled:hover { background: var(--bg-hover); }
+.btn-run:disabled:hover { background: #16a34a; }
 .tab {
   display: flex;
   align-items: center;

@@ -193,7 +193,7 @@ function people() {
 
 function approve(g: Guest, role: Role) {
   g.role = role;
-  send(g, { t: "welcome", role, isHost: g.isHost, you: { id: g.id, name: g.name, color: g.color }, rootName: path.basename(root) });
+  send(g, { t: "welcome", role, isHost: g.isHost, you: { id: g.id, name: g.name, color: g.color }, rootName: path.basename(root), running });
   send(g, { t: "term-output", data: scrollback });
   broadcast({ t: "people", people: people() });
   log(`  \x1b[32m${g.name} joined (${role}).\x1b[0m`);
@@ -205,23 +205,89 @@ const shell = process.platform === "win32" ? "powershell.exe" : process.env.SHEL
 let term: IPty;
 let scrollback = "";
 
+// The shell prints this invisible escape sequence every time it shows a prompt,
+// which tells us a program started with Run has finished.
+const PROMPT_MARK = "\x1b]633;D\x07";
+let running = false;
+
+function setRunning(value: boolean) {
+  if (running === value) return;
+  running = value;
+  broadcast({ t: "run-state", running });
+}
+
+function shellLaunch(): { args: string[]; env: Record<string, string> } {
+  const env = { ...process.env } as Record<string, string>;
+  if (process.platform === "win32") {
+    // Runs after the user's profile, so it wraps whatever prompt they have (conda, oh-my-posh...).
+    const setup = [
+      "$global:__codesharePrompt = $function:prompt",
+      "function global:prompt { [Console]::Write([char]27 + ']633;D' + [char]7); & $global:__codesharePrompt }",
+    ].join("\n");
+    return { args: ["-NoExit", "-EncodedCommand", Buffer.from(setup, "utf16le").toString("base64")], env };
+  }
+  const mark = `printf '\\033]633;D\\007'`;
+  env.PROMPT_COMMAND = env.PROMPT_COMMAND ? `${mark}; ${env.PROMPT_COMMAND}` : mark;
+  return { args: [], env };
+}
+
 function startShell() {
-  term = pty.spawn(shell, [], {
-    name: "xterm-256color",
-    cols: 100,
-    rows: 30,
-    cwd: root,
-    env: process.env as Record<string, string>,
-  });
-  term.onData((data) => {
-    scrollback = (scrollback + data).slice(-SCROLLBACK_MAX);
-    broadcast({ t: "term-output", data });
+  const { args, env } = shellLaunch();
+  term = pty.spawn(shell, args, { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env });
+  let carry = ""; // the marker can be split across chunks
+  term.onData((raw) => {
+    const combined = carry + raw;
+    const sawPrompt = combined.includes(PROMPT_MARK);
+    carry = sawPrompt ? "" : combined.slice(-PROMPT_MARK.length);
+    const data = raw.split(PROMPT_MARK).join("");
+    if (data) {
+      scrollback = (scrollback + data).slice(-SCROLLBACK_MAX);
+      broadcast({ t: "term-output", data });
+    }
+    if (sawPrompt) setRunning(false);
   });
   term.onExit(() => {
     if (shuttingDown) return;
+    setRunning(false);
     broadcast({ t: "term-output", data: "\r\n\x1b[2m[shell exited, restarting]\x1b[0m\r\n" });
     startShell();
   });
+}
+
+// ---------- run button ----------
+
+const isWin = process.platform === "win32";
+let lastStopAt = 0;
+const buildDir = path.join(os.tmpdir(), "codeshare-run");
+
+function quoteArg(p: string) {
+  return isWin ? `'${p.replace(/'/g, "''")}'` : `'${p.replace(/'/g, `'\\''`)}'`;
+}
+
+const INTERPRETERS: Record<string, string> = {
+  ".py": isWin ? "python" : "python3",
+  ".js": "node", ".mjs": "node", ".cjs": "node", ".ts": "node", ".mts": "node",
+  ".rb": "ruby", ".php": "php", ".pl": "perl", ".lua": "lua", ".r": "Rscript", ".jl": "julia",
+  ".go": "go run", ".java": "java", ".dart": "dart run", ".swift": "swift", ".sh": "bash",
+};
+
+/** The shell command that runs a file, chosen by extension. Null if we don't know how. */
+function runCommand(abs: string): string | null {
+  const ext = path.extname(abs).toLowerCase();
+  const file = quoteArg(abs);
+  if (ext in INTERPRETERS) return `${INTERPRETERS[ext]} ${file}`;
+  if (ext === ".ps1") return isWin ? `& ${file}` : `pwsh ${file}`;
+
+  // Compiled languages: build into a temp dir (not the shared folder), then run.
+  const compilers: Record<string, string> = { ".c": "gcc", ".cpp": "g++", ".cc": "g++", ".cxx": "g++", ".rs": "rustc" };
+  if (ext in compilers) {
+    fs.mkdirSync(buildDir, { recursive: true });
+    const exe = quoteArg(path.join(buildDir, path.basename(abs, ext) + (isWin ? ".exe" : "")));
+    const compile = `${compilers[ext]} ${file} -o ${exe}`;
+    // Windows PowerShell 5.1 has no &&.
+    return isWin ? `${compile}; if ($?) { & ${exe} }` : `${compile} && ${exe}`;
+  }
+  return null;
 }
 
 // ---------- files + live docs ----------
@@ -391,6 +457,38 @@ async function handleMessage(g: Guest, msg: any) {
       break;
     case "term-input":
       if (g.role === "full" && typeof msg.data === "string") term.write(msg.data);
+      break;
+    case "run": {
+      if (g.role !== "full") return;
+      if (running) return send(g, { t: "run-error", message: "Something is already running. Stop it first." });
+      const target = await resolveSafe(msg.path);
+      if (!target) return send(g, { t: "run-error", message: "Path not allowed" });
+      const cmd = runCommand(target.abs);
+      if (!cmd) {
+        const ext = path.extname(target.abs);
+        return send(g, { t: "run-error", message: `Don't know how to run ${ext ? `${ext} files` : "this file"} yet. Use the terminal.` });
+      }
+      // Save every pending edit first so the run sees exactly what's on screen.
+      for (const fd of loadedDocs) {
+        if (!fd.writeTimer) continue;
+        try {
+          flushWrite(fd);
+        } catch (err) {
+          log(`  Failed to save ${fd.key}: ${(err as Error).message}`);
+        }
+      }
+      // Right after Stop, the dying program can swallow keystrokes, so give it a moment.
+      const sinceStop = Date.now() - lastStopAt;
+      if (sinceStop < 800) await new Promise((r) => setTimeout(r, 800 - sinceStop));
+      term.write(cmd + "\r");
+      setRunning(true);
+      log(`  ${g.name} ran ${target.key}`);
+      break;
+    }
+    case "stop":
+      if (g.role !== "full") return;
+      lastStopAt = Date.now();
+      term.write("\x03");
       break;
     case "term-resize": {
       if (g.role !== "full") return;

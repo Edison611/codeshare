@@ -28,6 +28,19 @@ When someone opens a link, your terminal asks how to let them in:
 
 Press Ctrl+C to end the session. Pending edits are saved first.
 
+## Running code
+
+Open a file and click **▶ Run**, or press **Ctrl+Enter** in the editor. The file runs in the shared terminal, so everyone sees the output. While it runs, the button becomes **■ Stop**, which interrupts it (same as Ctrl+C). It switches back to Run when the program finishes. Only people with full access can run code. Unsaved edits are saved before each run.
+
+| File | Command |
+|---|---|
+| `.py` | `python` |
+| `.js` `.mjs` `.cjs` `.ts` | `node` |
+| `.c` / `.cpp` / `.rs` | `gcc` / `g++` / `rustc`, then runs the program (built in your temp folder) |
+| `.go` `.java` `.rb` `.php` `.sh` `.ps1` `.lua` `.pl` `.r` `.jl` `.dart` `.swift` | the usual runner |
+
+The language itself must be installed on the host's machine. For anything else, type the command in the terminal.
+
 ## How it works
 
 - `src/host.ts`: an HTTP + WebSocket server. It approves guests, runs one shared shell (`node-pty`), keeps a Yjs document per open file, saves edits to disk, and pulls in changes you make in your own editor.

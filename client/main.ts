@@ -1,7 +1,7 @@
 // codeshare guest UI: file explorer, co-editing (CodeMirror + Yjs), shared terminal (xterm.js).
 
 import { EditorView, basicSetup } from "codemirror";
-import { EditorState, Compartment, type Extension } from "@codemirror/state";
+import { EditorState, Compartment, Prec, type Extension } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { LanguageDescription } from "@codemirror/language";
@@ -41,6 +41,7 @@ const langCompartment = new Compartment();
 const expanded = new Set<string>([""]);
 let term: Terminal;
 let fit: FitAddon;
+let running = false;
 
 const canEdit = () => role === "edit" || role === "full";
 
@@ -145,7 +146,12 @@ function connect(name: string) {
         joined = true;
         role = msg.role;
         me = { ...msg.you, role: msg.role, isHost: msg.isHost };
+        running = msg.running;
         startWorkspace(msg.rootName);
+        break;
+      case "run-state":
+        running = msg.running;
+        updateRunButtons();
         break;
       case "people":
         renderPeople(msg.people);
@@ -184,6 +190,9 @@ function connect(name: string) {
       case "open-error":
         toast(`Can't open ${msg.path}: ${msg.message}`, "error");
         break;
+      case "run-error":
+        toast(msg.message, "error");
+        break;
     }
   };
 
@@ -199,6 +208,7 @@ function connect(name: string) {
     role = "read";
     if (activePath) activate(activePath); // rebuild as read-only
     term.options.disableStdin = true;
+    updateRunButtons();
   };
 }
 
@@ -216,7 +226,31 @@ function startWorkspace(rootName: string) {
 
   startTerminal();
   setupSplitter();
+  $("run-btn").onclick = runActive;
+  $("stop-btn").onclick = () => role === "full" && send({ t: "stop" });
+  updateRunButtons();
   send({ t: "ls", path: "" });
+}
+
+// ---------- run ----------
+
+function runActive() {
+  if (!activePath || role !== "full" || running) return;
+  send({ t: "run", path: activePath });
+  term.scrollToBottom();
+}
+
+function updateRunButtons() {
+  const allowed = role === "full";
+  const runBtn = $<HTMLButtonElement>("run-btn");
+  const stopBtn = $<HTMLButtonElement>("stop-btn");
+  // Only one is shown at a time: Run when idle, Stop while a program is running.
+  runBtn.hidden = running;
+  stopBtn.hidden = !running;
+  for (const b of [runBtn, stopBtn]) {
+    b.disabled = !allowed;
+    if (!allowed) b.title = "Only people with full access can run code";
+  }
 }
 
 function renderPeople(list: Person[]) {
@@ -356,6 +390,7 @@ function buildState(file: OpenFile) {
     doc: file.text.toString(),
     extensions: [
       basicSetup,
+      Prec.highest(keymap.of([{ key: "Mod-Enter", run: () => (runActive(), true) }])),
       keymap.of([indentWithTab]),
       oneDark,
       editorTheme,
@@ -373,6 +408,7 @@ function activate(path: string) {
   activePath = path;
   for (const f of files.values()) f.tab.classList.toggle("active", f === file);
   $("empty").hidden = true;
+  $("run-actions").hidden = false;
   if (view) view.setState(buildState(file));
   else view = new EditorView({ state: buildState(file), parent: $("editor") });
   view.focus();
@@ -399,6 +435,7 @@ function closeFile(path: string) {
       view?.destroy();
       view = null;
       $("empty").hidden = false;
+      $("run-actions").hidden = true;
       highlightActiveRow();
     }
   }
