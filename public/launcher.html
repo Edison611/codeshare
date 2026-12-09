@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>codeshare · launcher</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%237c5cff'/><path d='M12 10l-6 6 6 6M20 10l6 6-6 6' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="gate launcher">
+      <div class="gate-card launcher-card">
+        <div class="brand brand-lg">
+          <span class="brand-mark">&lt;/&gt;</span>
+          <span>codeshare</span>
+        </div>
+
+        <!-- A folder is being shared -->
+        <section id="active" hidden>
+          <div class="live">
+            <span class="live-dot"></span>
+            <h1>Sharing <span id="active-name"></span></h1>
+          </div>
+          <div id="active-path" class="project-path"></div>
+          <p id="active-meta" class="muted small active-meta"></p>
+          <div class="row-buttons">
+            <a id="open-btn" class="btn btn-accent" href="#">Open workspace</a>
+            <button id="stop-btn" class="btn btn-danger">Stop sharing</button>
+          </div>
+        </section>
+
+        <!-- Nothing shared yet -->
+        <section id="idle" hidden>
+          <h1>Share a folder</h1>
+          <p class="muted">Pick a project. You'll get links to send friends, and you approve everyone who joins.</p>
+
+          <div id="recent-wrap" hidden>
+            <h2>Recent</h2>
+            <div id="projects" class="projects"></div>
+          </div>
+
+          <h2>New</h2>
+          <button id="browse-btn" class="btn btn-accent btn-big">Choose a folder…</button>
+          <form id="path-form" class="choose-row">
+            <input id="path-input" placeholder="…or paste a path, e.g. C:\Users\you\project" spellcheck="false" />
+            <button class="btn" type="submit">Share</button>
+          </form>
+
+          <label class="toggle">
+            <input type="checkbox" id="tunnel-toggle" />
+            <span>Public link for friends outside your Wi-Fi <span class="muted">(Cloudflare tunnel)</span></span>
+          </label>
+          <p id="error" class="error-text"></p>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="/launcher.js"></script>
+  </body>
+</html>

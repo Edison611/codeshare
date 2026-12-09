@@ -50,10 +50,27 @@
         <div class="topbar-right">
           <div id="people" class="people"></div>
           <span id="role-badge" class="badge"></span>
+          <div id="host-controls" class="host-controls" hidden>
+            <button id="invite-btn" class="btn btn-sm btn-accent">Invite</button>
+            <button id="end-btn" class="btn btn-sm">End session</button>
+          </div>
+        </div>
+        <div id="invite-pop" class="popover" hidden>
+          <div class="popover-section">
+            <div class="popover-label">Same Wi-Fi</div>
+            <div id="invite-lan"></div>
+          </div>
+          <div class="popover-section">
+            <div class="popover-label">Anywhere</div>
+            <div id="invite-public"></div>
+          </div>
+          <p class="muted small popover-note">You'll be asked to approve everyone who opens a link.</p>
         </div>
       </header>
 
-      <div id="banner" class="banner" hidden></div>
+      <div id="requests" class="requests"></div>
+
+      <div id="banner" class="banner" hidden><span id="banner-text"></span> <a id="banner-link" href="/launcher" hidden>Back to launcher</a></div>
 
       <div class="main">
         <aside class="sidebar">

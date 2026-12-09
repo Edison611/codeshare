@@ -111,8 +111,14 @@ function deny(title: string, reason: string) {
 
 const nameInput = $<HTMLInputElement>("name-input");
 nameInput.value = localStorage.getItem("codeshare-name") ?? "";
-if (!secret) deny("Missing invite", "This link is incomplete. Ask the host to send it again.");
-else nameInput.focus();
+const isLocalhost = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+if (!secret) {
+  // The host opening the bare address wants the launcher; anyone else has a broken link.
+  if (isLocalhost) location.replace("/launcher");
+  else deny("Missing invite", "This link is incomplete. Ask the host to send it again.");
+} else if (secret.startsWith("h")) {
+  connect(nameInput.value.trim() || "Host"); // host link: skip the name form
+} else nameInput.focus();
 
 $("join-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -131,6 +137,8 @@ function connect(name: string) {
   let denied = false;
 
   ws.onopen = () => send({ t: "hello", secret, name });
+  // Leave cleanly when navigating away, rather than lingering in everyone's people list.
+  window.addEventListener("pagehide", () => ws.close(1000, "Left"));
 
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
@@ -193,6 +201,15 @@ function connect(name: string) {
       case "run-error":
         toast(msg.message, "error");
         break;
+      case "host-info":
+        renderInvite(msg);
+        break;
+      case "join-request":
+        addJoinRequest(msg);
+        break;
+      case "join-resolved":
+        document.querySelector(`.request[data-id="${msg.id}"]`)?.remove();
+        break;
     }
   };
 
@@ -202,9 +219,16 @@ function connect(name: string) {
       deny("Couldn't connect", e.reason || "The session may have ended.");
       return;
     }
-    const banner = $("banner");
-    banner.textContent = `Disconnected${e.reason ? `: ${e.reason}` : ""}. Refresh to rejoin.`;
-    banner.hidden = false;
+    if (me.isHost && endingSession) {
+      location.href = "/launcher";
+      return;
+    }
+    $("banner-text").textContent = `Disconnected${e.reason ? `: ${e.reason}` : ""}.${me.isHost ? "" : " Refresh to rejoin."}`;
+    $("banner-link").hidden = !me.isHost;
+    $("banner").hidden = false;
+    $("host-controls").hidden = true;
+    $("invite-pop").hidden = true;
+    $("requests").replaceChildren();
     role = "read";
     if (activePath) activate(activePath); // rebuild as read-only
     term.options.disableStdin = true;
@@ -229,7 +253,114 @@ function startWorkspace(rootName: string) {
   $("run-btn").onclick = runActive;
   $("stop-btn").onclick = () => role === "full" && send({ t: "stop" });
   updateRunButtons();
+  if (me.isHost) setupHostControls();
   send({ t: "ls", path: "" });
+}
+
+// ---------- host controls ----------
+
+let endingSession = false;
+
+function setupHostControls() {
+  $("host-controls").hidden = false;
+  const pop = $("invite-pop");
+  $("invite-btn").onclick = (e) => {
+    e.stopPropagation();
+    pop.hidden = !pop.hidden;
+  };
+  document.addEventListener("click", (e) => {
+    if (!pop.hidden && !pop.contains(e.target as Node)) pop.hidden = true;
+  });
+
+  // Two clicks to end, so a stray click doesn't kick everyone out.
+  const end = $<HTMLButtonElement>("end-btn");
+  let armed: number | undefined;
+  end.onclick = () => {
+    if (armed) {
+      clearTimeout(armed);
+      endingSession = true;
+      send({ t: "end-session" });
+      return;
+    }
+    end.textContent = "Click again to end";
+    end.classList.add("btn-stop");
+    armed = window.setTimeout(() => {
+      armed = undefined;
+      end.textContent = "End session";
+      end.classList.remove("btn-stop");
+    }, 3000);
+  };
+}
+
+function linkRow(url: string, label?: string) {
+  const row = el("div", "link-row");
+  if (label) row.append(el("span", "link-tag", label));
+  const input = el("input", "link-input");
+  input.readOnly = true;
+  input.value = url;
+  input.onfocus = () => input.select();
+  const copy = el("button", "btn btn-sm", "Copy");
+  copy.onclick = async () => {
+    await navigator.clipboard.writeText(url);
+    copy.textContent = "Copied!";
+    setTimeout(() => (copy.textContent = "Copy"), 1500);
+  };
+  row.append(input, copy);
+  return row;
+}
+
+function renderInvite(info: { links: { lan: { label: string; url: string }[]; public: string | null }; tunnel: string }) {
+  const lan = $("invite-lan");
+  lan.replaceChildren(
+    ...(info.links.lan.length
+      ? info.links.lan.map((l) => linkRow(l.url, l.label === "Network" ? undefined : l.label))
+      : [el("p", "muted small", "Not connected to a network.")]),
+  );
+
+  const pub = $("invite-public");
+  if (info.tunnel === "on" && info.links.public) {
+    pub.replaceChildren(linkRow(info.links.public));
+  } else if (info.tunnel === "starting") {
+    pub.replaceChildren(el("p", "muted small", "Creating a public link… (takes ~10 seconds)"));
+  } else {
+    const btn = el("button", "btn btn-sm btn-accent", info.tunnel === "error" ? "Try again" : "Create public link");
+    btn.onclick = () => send({ t: "start-tunnel" });
+    const parts: HTMLElement[] = [btn];
+    if (info.tunnel === "error") {
+      const p = el("p", "muted small");
+      p.append("Couldn't start the tunnel. Is cloudflared installed? ", el("code", "", "winget install --id Cloudflare.cloudflared"));
+      parts.unshift(p);
+    }
+    pub.replaceChildren(...parts);
+  }
+}
+
+function addJoinRequest(req: { id: number; name: string; addr: string }) {
+  if (document.querySelector(`.request[data-id="${req.id}"]`)) return;
+  const card = el("div", "request");
+  card.dataset.id = String(req.id);
+  const head = el("div", "request-head");
+  const who = el("div");
+  who.append(el("strong", "", req.name), el("span", "muted small", ` wants to join · ${req.addr}`));
+  head.append(who);
+  const actions = el("div", "request-actions");
+  const choices: [string, string, string][] = [
+    ["full", "Full access", "Edit files and use your terminal"],
+    ["edit", "Edit", "Edit files only"],
+    ["read", "Read-only", "Watch only"],
+  ];
+  for (const [value, label, title] of choices) {
+    const b = el("button", `btn btn-sm${value === "edit" ? " btn-accent" : ""}`, label);
+    b.title = title;
+    b.onclick = () => send({ t: "approve", id: req.id, role: value });
+    actions.append(b);
+  }
+  const deny = el("button", "btn btn-sm btn-ghost", "Deny");
+  deny.onclick = () => send({ t: "approve", id: req.id, role: null });
+  actions.append(deny);
+  card.append(head, actions);
+  $("requests").append(card);
+  toast(`${req.name} wants to join`);
 }
 
 // ---------- run ----------

@@ -2,31 +2,39 @@
 
 Share a folder with friends using a link. They can edit files with you live and use a shared terminal. Everything runs on your machine, with no server to pay for.
 
-## Run it
+## Setup (once)
 
 ```sh
 npm install
-npm start -- C:\path\to\project            # share a folder (default: current dir)
-npm start -- C:\path\to\project --tunnel   # also get a public link for friends anywhere
+npm run build
+npm link        # adds a global `codeshare` command
 ```
 
-It prints three links:
+For public links (friends outside your Wi-Fi), also install cloudflared. It's free and needs no account:
+`winget install --id Cloudflare.cloudflared`
 
-- **You**: open this yourself. It joins with full access and no prompt. Don't share it.
-- **Network**: send this to friends on the same Wi-Fi.
-- **Public** (with `--tunnel`): send this to friends anywhere. It needs `cloudflared`, which is free and needs no account:
-  `winget install --id Cloudflare.cloudflared`
+## Start sharing
 
-When someone opens a link, your terminal asks how to let them in:
-
-| Key | Access |
+| Command | What it does |
 |---|---|
-| `f` | Full: edit files **and type in your terminal** (they can run any command as you) |
-| `e` | Edit files only |
-| `r` | Read-only |
-| Enter | Deny |
+| `codeshare` | Opens the **launcher** in your browser. Pick a recent project or **Choose a folder…** |
+| `codeshare .` | Shares the folder you're in |
+| `codeshare myapp` | Shares a saved project by name |
+| `codeshare <path> --tunnel` | Shares a folder and creates a public link right away |
 
-Press Ctrl+C to end the session. Pending edits are saved first.
+You can also double-click **Codeshare.cmd** in this folder (pin a shortcut to it on your desktop or taskbar).
+
+Every folder you share is remembered in `projects.json` and listed in the launcher. To change a project's name for `codeshare <name>`, edit that file.
+
+## Hosting a session
+
+Sharing opens the workspace with you as host. In the top bar:
+
+- **Invite**: copy the link for friends on your Wi-Fi, or click **Create public link** for friends anywhere.
+- **Join requests** pop up when someone opens a link. Choose **Full access** (edit files and use your terminal, so they can run any command as you), **Edit**, **Read-only** or **Deny**. You can also answer in the terminal window: `f` / `e` / `r` / Enter.
+- **End session** (click twice) disconnects everyone and takes you back to the launcher.
+
+Pending edits are saved when a session ends. Ctrl+C in the terminal window quits codeshare.
 
 ## Running code
 
@@ -43,7 +51,8 @@ The language itself must be installed on the host's machine. For anything else, 
 
 ## How it works
 
-- `src/host.ts`: an HTTP + WebSocket server. It approves guests, runs one shared shell (`node-pty`), keeps a Yjs document per open file, saves edits to disk, and pulls in changes you make in your own editor.
+- `src/host.ts`: an HTTP + WebSocket server. It serves the launcher (localhost only), approves guests, runs one shared shell (`node-pty`), keeps a Yjs document per open file, saves edits to disk, and pulls in changes you make in your own editor.
+- `public/launcher.html` + `launcher.js`: the folder picker page.
 - `client/main.ts`: the browser UI (CodeMirror 6 + `y-codemirror.next` for co-editing and cursors, xterm.js for the terminal). `npm run build` bundles it into `public/build/`.
 
 ## Security notes
@@ -51,4 +60,5 @@ The language itself must be installed on the host's machine. For anything else, 
 - Links carry a random 128-bit secret in the URL fragment (`#...`), so it never appears in server logs.
 - Nobody joins without your approval, and each session gets new links.
 - File access is locked to the shared folder, including symlinks. `.git`, `node_modules` and similar folders are hidden.
-- With `--tunnel`, traffic passes through Cloudflare.
+- The launcher and its API only answer the host's own browser on localhost. They aren't reachable from your network, through the tunnel, or by other websites.
+- With a public link, traffic passes through Cloudflare.

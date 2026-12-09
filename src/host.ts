@@ -1,5 +1,5 @@
-// codeshare host: serves the guest UI, a shared terminal, and live-synced files
-// for one folder, entirely from this machine.
+// codeshare host: serves a local launcher, plus the guest UI, a shared terminal, and
+// live-synced files for whichever folder is being shared, entirely from this machine.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -23,33 +23,28 @@ const { values, positionals } = parseArgs({
   options: {
     port: { type: "string", short: "p", default: "4000" },
     tunnel: { type: "boolean", short: "t", default: false },
+    "no-open": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
 });
 
 if (values.help) {
-  console.log(`Usage: npm start -- [folder] [--port 4000] [--tunnel]
+  console.log(`Usage: codeshare [folder | project name] [--tunnel] [--port 4000] [--no-open]
 
-  folder      Folder to share (default: current directory)
-  --port, -p  Port to listen on (default: 4000)
-  --tunnel    Also expose a public link via a free Cloudflare quick tunnel`);
+  (nothing)     Open the launcher in your browser and pick a folder there
+  folder        Share this folder right away (e.g. "codeshare ." for the current one)
+  project name  Share a project saved in the launcher, by name
+  --tunnel      Also create a public link via a free Cloudflare quick tunnel
+  --port, -p    Port to listen on (default: 4000)
+  --no-open     Don't open the browser automatically`);
   process.exit(0);
 }
 
-// `npm start` runs from the package dir; INIT_CWD is where the user actually typed it.
-const baseDir = process.env.INIT_CWD ?? process.cwd();
-const root = path.resolve(baseDir, positionals[0] ?? ".");
-if (!fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
-  console.error(`Not a folder: ${root}`);
-  process.exit(1);
-}
-const realRoot = fs.realpathSync(root);
 const port = Number(values.port);
-const guestSecret = crypto.randomBytes(16).toString("base64url");
-const hostSecret = crypto.randomBytes(16).toString("base64url");
-
+const isWin = process.platform === "win32";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, "..", "public");
+const projectsFile = process.env.CODESHARE_PROJECTS ?? path.join(here, "..", "projects.json");
 
 // Never listed, opened, or watched.
 const HIDDEN = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".DS_Store"]);
@@ -57,7 +52,7 @@ const MAX_FILE_BYTES = 1024 * 1024;
 const SCROLLBACK_MAX = 200_000;
 const COLORS = ["#f97316", "#22c55e", "#3b82f6", "#e11d48", "#a855f7", "#14b8a6", "#eab308", "#ec4899"];
 
-// ---------- types ----------
+// ---------- types + session state ----------
 
 type Role = "read" | "edit" | "full";
 
@@ -82,16 +77,30 @@ interface FileDoc {
   writeTimer?: NodeJS.Timeout;
 }
 
+interface Session {
+  tunnel?: ChildProcess;
+  tunnelUrl?: string;
+  tunnelState: "off" | "starting" | "on" | "error";
+  watcher?: fs.FSWatcher;
+}
+
+// One folder is shared at a time. These are reset by startSession/endSession.
+let session: Session | null = null;
+let root = "";
+let realRoot = "";
+let guestSecret = "";
+let hostSecret = "";
+
 const guests = new Set<Guest>();
 let nextGuestId = 1;
 let shuttingDown = false;
 
-// ---------- logging + approval prompt ----------
+// ---------- logging + approvals ----------
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-let asking = false;
 let rlClosed = false;
-const pendingApprovals: Guest[] = [];
+const waiting: Guest[] = []; // guests awaiting a decision, in arrival order
+let asking: { g: Guest; ac: AbortController } | null = null; // current terminal prompt
 
 function log(msg: string) {
   if (asking && process.stdout.isTTY) {
@@ -104,34 +113,51 @@ function log(msg: string) {
   }
 }
 
-function askNext() {
-  if (asking) return;
-  const g = pendingApprovals.shift();
-  if (!g) return;
-  if (g.ws.readyState !== WebSocket.OPEN) return askNext();
-  if (rlClosed) {
-    // No terminal to ask in (e.g. stdin was closed), so nobody can be approved.
-    send(g, { t: "denied", reason: "The host can't approve guests right now" });
-    g.ws.close(1000, "No approval prompt");
-    return askNext();
+function requestApproval(g: Guest) {
+  waiting.push(g);
+  send(g, { t: "waiting" });
+  log(`  ${g.name} is waiting for approval...`);
+  broadcast({ t: "join-request", id: g.id, name: g.name, addr: g.addr }, (h) => h.isHost);
+  askNext();
+}
+
+/** Approve or decline a waiting guest. Called from the terminal prompt or the host's browser. */
+function decide(g: Guest, role: Role | null, via: "terminal" | "browser") {
+  const i = waiting.indexOf(g);
+  if (i === -1) return; // already decided
+  waiting.splice(i, 1);
+  broadcast({ t: "join-resolved", id: g.id }, (h) => h.isHost);
+  if (asking?.g === g) {
+    asking.ac.abort();
+    asking = null;
+    if (via === "browser") console.log("(answered in the browser)");
   }
-  asking = true;
+  if (g.ws.readyState === WebSocket.OPEN) {
+    if (role) approve(g, role);
+    else {
+      send(g, { t: "denied" });
+      g.ws.close(1000, "Declined by host");
+      log(`  Declined ${g.name}.`);
+    }
+  }
+  askNext();
+}
+
+function askNext() {
+  if (asking || rlClosed) return;
+  const g = waiting.find((w) => w.ws.readyState === WebSocket.OPEN);
+  if (!g) return;
+  const ac = new AbortController();
+  asking = { g, ac };
   process.stdout.write("\x07"); // bell so the host notices
   rl.question(
     `\n\x1b[1m${g.name}\x1b[0m (${g.addr}) wants to join.\n  [f]ull (edit + terminal)  [e]dit files  [r]ead-only  [N]o: `,
+    { signal: ac.signal },
     (answer) => {
-      asking = false;
+      if (asking?.g !== g) return;
+      asking = null;
       const a = answer.trim().toLowerCase();
-      const role: Role | null = a.startsWith("f") ? "full" : a.startsWith("e") ? "edit" : a.startsWith("r") ? "read" : null;
-      if (g.ws.readyState === WebSocket.OPEN) {
-        if (role) approve(g, role);
-        else {
-          send(g, { t: "denied" });
-          g.ws.close(1000, "Declined by host");
-          log(`  Declined ${g.name}.`);
-        }
-      }
-      askNext();
+      decide(g, a.startsWith("f") ? "full" : a.startsWith("e") ? "edit" : a.startsWith("r") ? "read" : null, "terminal");
     },
   );
 }
@@ -155,7 +181,7 @@ function sanitizeName(raw: unknown): string {
 }
 
 function secretMatches(given: unknown, expected: string): boolean {
-  if (typeof given !== "string") return false;
+  if (typeof given !== "string" || !expected) return false;
   const a = crypto.createHash("sha256").update(given).digest();
   const b = crypto.createHash("sha256").update(expected).digest();
   return crypto.timingSafeEqual(a, b);
@@ -171,7 +197,7 @@ function isInside(parent: string, child: string): boolean {
 
 /** Resolve a client-supplied relative path, refusing anything outside the shared folder. */
 async function resolveSafe(rel: unknown): Promise<{ abs: string; key: string } | null> {
-  if (typeof rel !== "string" || rel.length > 1024 || rel.includes("\0")) return null;
+  if (!session || typeof rel !== "string" || rel.length > 1024 || rel.includes("\0")) return null;
   const abs = path.resolve(root, rel);
   if (!isInside(root, abs)) return null;
   const key = path.relative(root, abs).split(path.sep).join("/");
@@ -195,14 +221,53 @@ function approve(g: Guest, role: Role) {
   g.role = role;
   send(g, { t: "welcome", role, isHost: g.isHost, you: { id: g.id, name: g.name, color: g.color }, rootName: path.basename(root), running });
   send(g, { t: "term-output", data: scrollback });
+  if (g.isHost) {
+    send(g, { t: "host-info", ...hostInfo() });
+    for (const w of waiting) send(g, { t: "join-request", id: w.id, name: w.name, addr: w.addr });
+  }
   broadcast({ t: "people", people: people() });
   log(`  \x1b[32m${g.name} joined (${role}).\x1b[0m`);
 }
 
+// ---------- links ----------
+
+// Adapters friends can't reach: VMs, WSL, Bluetooth, VPN shims.
+const VIRTUAL_ADAPTER = /vEthernet|WSL|Hyper-V|VirtualBox|VMware|Bluetooth|Loopback|OpenVPN|Npcap|docker/i;
+
+function lanAddresses(): { ip: string; label: string }[] {
+  const found: { ip: string; label: string }[] = [];
+  for (const [name, infos] of Object.entries(os.networkInterfaces())) {
+    for (const i of infos ?? []) {
+      if (i.family !== "IPv4" || i.internal) continue;
+      if (i.address.startsWith("169.254.")) continue; // link-local: adapter isn't actually connected
+      if (i.address.startsWith("192.168.56.")) continue; // VirtualBox host-only default
+      if (VIRTUAL_ADAPTER.test(name)) continue;
+      found.push({ ip: i.address, label: /tailscale/i.test(name) ? "Tailscale" : "Network" });
+    }
+  }
+  return found;
+}
+
+function links() {
+  return {
+    host: `http://localhost:${port}/#${hostSecret}`,
+    lan: lanAddresses().map(({ ip, label }) => ({ label, url: `http://${ip}:${port}/#${guestSecret}` })),
+    public: session?.tunnelUrl ? `${session.tunnelUrl}/#${guestSecret}` : null,
+  };
+}
+
+function hostInfo() {
+  return { links: links(), tunnel: session?.tunnelState ?? "off" };
+}
+
+function notifyHosts() {
+  broadcast({ t: "host-info", ...hostInfo() }, (h) => h.isHost);
+}
+
 // ---------- shared terminal ----------
 
-const shell = process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "bash";
-let term: IPty;
+const shell = isWin ? "powershell.exe" : process.env.SHELL || "bash";
+let term: IPty | undefined;
 let scrollback = "";
 
 // The shell prints this invisible escape sequence every time it shows a prompt,
@@ -218,7 +283,7 @@ function setRunning(value: boolean) {
 
 function shellLaunch(): { args: string[]; env: Record<string, string> } {
   const env = { ...process.env } as Record<string, string>;
-  if (process.platform === "win32") {
+  if (isWin) {
     // Runs after the user's profile, so it wraps whatever prompt they have (conda, oh-my-posh...).
     const setup = [
       "$global:__codesharePrompt = $function:prompt",
@@ -233,9 +298,11 @@ function shellLaunch(): { args: string[]; env: Record<string, string> } {
 
 function startShell() {
   const { args, env } = shellLaunch();
-  term = pty.spawn(shell, args, { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env });
+  const t = pty.spawn(shell, args, { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env });
+  term = t;
   let carry = ""; // the marker can be split across chunks
-  term.onData((raw) => {
+  t.onData((raw) => {
+    if (term !== t) return; // output from a shell that's been replaced
     const combined = carry + raw;
     const sawPrompt = combined.includes(PROMPT_MARK);
     carry = sawPrompt ? "" : combined.slice(-PROMPT_MARK.length);
@@ -246,8 +313,8 @@ function startShell() {
     }
     if (sawPrompt) setRunning(false);
   });
-  term.onExit(() => {
-    if (shuttingDown) return;
+  t.onExit(() => {
+    if (term !== t || shuttingDown) return;
     setRunning(false);
     broadcast({ t: "term-output", data: "\r\n\x1b[2m[shell exited, restarting]\x1b[0m\r\n" });
     startShell();
@@ -256,7 +323,6 @@ function startShell() {
 
 // ---------- run button ----------
 
-const isWin = process.platform === "win32";
 let lastStopAt = 0;
 const buildDir = path.join(os.tmpdir(), "codeshare-run");
 
@@ -315,6 +381,17 @@ function flushWrite(fd: FileDoc) {
   const content = fd.text.toString();
   fd.lastDisk = content;
   fs.writeFileSync(fd.abs, fd.eol === "\n" ? content : content.replace(/\n/g, fd.eol));
+}
+
+function flushAllWrites() {
+  for (const fd of loadedDocs) {
+    if (!fd.writeTimer) continue;
+    try {
+      flushWrite(fd);
+    } catch (err) {
+      log(`  Failed to save ${fd.key}: ${(err as Error).message}`);
+    }
+  }
 }
 
 function scheduleWrite(fd: FileDoc) {
@@ -396,9 +473,9 @@ async function reloadFromDisk(key: string) {
 const reloadTimers = new Map<string, NodeJS.Timeout>();
 let treeTimer: NodeJS.Timeout | undefined;
 
-function watchFolder() {
+function watchFolder(): fs.FSWatcher | undefined {
   try {
-    fs.watch(root, { recursive: true }, (_event, filename) => {
+    return fs.watch(root, { recursive: true }, (_event, filename) => {
       if (!filename) return;
       const key = filename.toString().split(path.sep).join("/");
       if (key.split("/").some((seg) => HIDDEN.has(seg))) return;
@@ -413,7 +490,195 @@ function watchFolder() {
     });
   } catch (err) {
     log(`  File watching unavailable: ${(err as Error).message}`);
+    return undefined;
   }
+}
+
+// ---------- tunnel ----------
+
+function startTunnel() {
+  const s = session;
+  if (!s || s.tunnel) return;
+  s.tunnelState = "starting";
+  s.tunnelUrl = undefined;
+  notifyHosts();
+  log("  Public:  starting Cloudflare tunnel...");
+
+  const proc = spawn("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://localhost:${port}`], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  s.tunnel = proc;
+  let found = false;
+  const onData = (buf: Buffer) => {
+    const m = buf.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+    if (!m || found || session !== s || m[0] === "https://api.trycloudflare.com") return;
+    found = true;
+    s.tunnelUrl = m[0];
+    s.tunnelState = "on";
+    log(`  \x1b[1mPublic:  ${m[0]}/#${guestSecret}\x1b[0m  <- send this to friends anywhere`);
+    notifyHosts();
+  };
+  proc.stdout?.on("data", onData);
+  proc.stderr?.on("data", onData);
+  proc.on("error", () => {
+    if (session !== s) return;
+    log("  \x1b[33mcloudflared isn't installed, so there's no public link.\x1b[0m");
+    log("  Install it with:  winget install --id Cloudflare.cloudflared   (then restart codeshare)");
+  });
+  proc.on("close", (code) => {
+    if (session !== s || s.tunnel !== proc) return;
+    s.tunnel = undefined;
+    s.tunnelUrl = undefined;
+    s.tunnelState = found ? "off" : "error";
+    if (found) log(`  Tunnel stopped (exit ${code}).`);
+    notifyHosts();
+  });
+}
+
+// ---------- sessions ----------
+
+function printLinks() {
+  console.log(`\n\x1b[1mcodeshare\x1b[0m is sharing \x1b[36m${root}\x1b[0m\n`);
+  const l = links();
+  console.log(`  You:     ${l.host}   (host link, don't share)`);
+  for (const { label, url } of l.lan) {
+    console.log(`  ${`${label}:`.padEnd(9)}${url}   <- friends on the same ${label === "Tailscale" ? "tailnet" : "Wi-Fi"}`);
+  }
+  if (!l.lan.length) console.log(`  Network: no Wi-Fi/Ethernet connection found`);
+}
+
+function startSession(dir: string, withTunnel: boolean): string | null {
+  if (session) return `Already sharing ${path.basename(root)}. Stop that session first.`;
+  const abs = path.resolve(dir);
+  if (!fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return `Not a folder: ${abs}`;
+
+  root = abs;
+  realRoot = fs.realpathSync(abs);
+  // Prefixes let the page tell a host link (auto-join) from a guest link (ask for a name).
+  guestSecret = "g" + crypto.randomBytes(16).toString("base64url");
+  hostSecret = "h" + crypto.randomBytes(16).toString("base64url");
+  session = { tunnelState: "off" };
+  scrollback = "";
+  running = false;
+  startShell();
+  session.watcher = watchFolder();
+  rememberProject(abs);
+
+  printLinks();
+  if (withTunnel) startTunnel();
+  else console.log(`  Public:  off. Use Invite > "Create public link" in the workspace, or start with --tunnel`);
+  console.log(`\n  Approve guests in the workspace or here. "Full" access means they can run any command as you.`);
+  console.log(`  Press Ctrl+C to quit codeshare.\n`);
+  return null;
+}
+
+function endSession() {
+  const s = session;
+  if (!s) return;
+  flushAllWrites();
+  for (const g of guests) g.ws.close(1000, "Host ended the session");
+  guests.clear();
+  waiting.length = 0;
+  if (asking) {
+    asking.ac.abort();
+    asking = null;
+  }
+  const t = term;
+  term = undefined;
+  try {
+    t?.kill();
+  } catch {
+    // already gone
+  }
+  s.tunnel?.kill();
+  s.watcher?.close();
+  for (const timer of reloadTimers.values()) clearTimeout(timer);
+  reloadTimers.clear();
+  clearTimeout(treeTimer);
+  docs.clear();
+  loadedDocs.clear();
+  scrollback = "";
+  running = false;
+  session = null;
+  hostSecret = guestSecret = "";
+  if (!shuttingDown) log(`\n  Stopped sharing ${root}.\n  Launcher: http://localhost:${port}/launcher\n`);
+}
+
+// ---------- saved projects ----------
+
+interface Project {
+  name: string;
+  path: string;
+  lastUsed: number;
+}
+
+const samePath = (a: string, b: string) =>
+  isWin ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+
+function loadProjects(): Project[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(projectsFile, "utf8"));
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((p) => p && typeof p.path === "string")
+      .map((p) => ({ name: String(p.name || path.basename(p.path)), path: String(p.path), lastUsed: Number(p.lastUsed) || 0 }));
+  } catch {
+    return [];
+  }
+}
+
+function saveProjects(list: Project[]) {
+  fs.writeFileSync(projectsFile, JSON.stringify(list, null, 2) + "\n");
+}
+
+function rememberProject(dir: string) {
+  const list = loadProjects();
+  let p = list.find((x) => samePath(x.path, dir));
+  if (!p) {
+    p = { name: path.basename(dir) || dir, path: dir, lastUsed: 0 };
+    list.push(p);
+  }
+  p.lastUsed = Date.now();
+  try {
+    saveProjects(list);
+  } catch (err) {
+    log(`  Couldn't save project list: ${(err as Error).message}`);
+  }
+}
+
+/** A CLI argument is either a folder path or the name of a saved project. */
+function resolveFolderArg(arg: string): string | null {
+  // `npm start` runs from the package dir; INIT_CWD is where the user actually typed it.
+  const abs = path.resolve(process.env.INIT_CWD ?? process.cwd(), arg);
+  if (fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return abs;
+  const match = loadProjects().find((p) => p.name.toLowerCase() === arg.toLowerCase());
+  return match?.path ?? null;
+}
+
+// ---------- native folder picker ----------
+
+let picking = false;
+
+function pickFolder(): Promise<string | null> {
+  // A topmost owner window so the dialog appears above the browser.
+  const script = [
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }",
+    "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+    "$d.Description = 'Choose a folder to share with codeshare'",
+    "if ($d.ShowDialog($owner) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }",
+  ].join("\n");
+  return new Promise((resolve) => {
+    const proc = spawn("powershell.exe", ["-NoProfile", "-STA", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    let out = "";
+    proc.stdout.on("data", (d) => (out += d));
+    proc.on("close", () => resolve(out.trim() || null));
+    proc.on("error", () => resolve(null));
+  });
 }
 
 // ---------- message handling ----------
@@ -456,7 +721,7 @@ async function handleMessage(g: Guest, msg: any) {
       broadcast({ t: "awareness", path: msg.path, update: msg.update }, (o) => o !== g && o.open.has(msg.path));
       break;
     case "term-input":
-      if (g.role === "full" && typeof msg.data === "string") term.write(msg.data);
+      if (g.role === "full" && typeof msg.data === "string") term?.write(msg.data);
       break;
     case "run": {
       if (g.role !== "full") return;
@@ -469,18 +734,11 @@ async function handleMessage(g: Guest, msg: any) {
         return send(g, { t: "run-error", message: `Don't know how to run ${ext ? `${ext} files` : "this file"} yet. Use the terminal.` });
       }
       // Save every pending edit first so the run sees exactly what's on screen.
-      for (const fd of loadedDocs) {
-        if (!fd.writeTimer) continue;
-        try {
-          flushWrite(fd);
-        } catch (err) {
-          log(`  Failed to save ${fd.key}: ${(err as Error).message}`);
-        }
-      }
+      flushAllWrites();
       // Right after Stop, the dying program can swallow keystrokes, so give it a moment.
       const sinceStop = Date.now() - lastStopAt;
       if (sinceStop < 800) await new Promise((r) => setTimeout(r, 800 - sinceStop));
-      term.write(cmd + "\r");
+      term?.write(cmd + "\r");
       setRunning(true);
       log(`  ${g.name} ran ${target.key}`);
       break;
@@ -488,23 +746,38 @@ async function handleMessage(g: Guest, msg: any) {
     case "stop":
       if (g.role !== "full") return;
       lastStopAt = Date.now();
-      term.write("\x03");
+      term?.write("\x03");
       break;
     case "term-resize": {
       if (g.role !== "full") return;
       const cols = Math.max(20, Math.min(500, Math.floor(Number(msg.cols)) || 0));
       const rows = Math.max(5, Math.min(200, Math.floor(Number(msg.rows)) || 0));
       try {
-        term.resize(cols, rows);
+        term?.resize(cols, rows);
       } catch {
         // shell may be restarting
       }
       break;
     }
+
+    // Host-only controls
+    case "approve": {
+      if (!g.isHost) return;
+      const w = waiting.find((x) => x.id === msg.id);
+      const role = ["full", "edit", "read"].includes(msg.role) ? (msg.role as Role) : null;
+      if (w) decide(w, role, "browser");
+      break;
+    }
+    case "start-tunnel":
+      if (g.isHost) startTunnel();
+      break;
+    case "end-session":
+      if (g.isHost) endSession();
+      break;
   }
 }
 
-// ---------- http + websocket ----------
+// ---------- http: launcher API + static files ----------
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -515,13 +788,118 @@ const MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+const isLoopback = (addr: string | undefined) => addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+
+/** The launcher controls this machine, so only the host's own browser may use it: not LAN, not the tunnel. */
+function isLauncherRequest(req: http.IncomingMessage) {
+  const hostname = (req.headers.host ?? "").replace(/:\d+$/, "");
+  return (
+    isLoopback(req.socket.remoteAddress) &&
+    !req.headers["cf-connecting-ip"] &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(hostname) // blocks DNS-rebinding
+  );
+}
+
+async function readJson(req: http.IncomingMessage): Promise<any> {
+  let body = "";
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 64 * 1024) throw new Error("Body too large");
+  }
+  return body ? JSON.parse(body) : {};
+}
+
+function json(res: http.ServerResponse, status: number, data: unknown) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(data));
+}
+
+function launcherState() {
+  return {
+    session: session
+      ? {
+          name: path.basename(root),
+          path: root,
+          hostLink: links().host,
+          guests: [...guests].filter((g) => g.role && !g.isHost).length,
+          waiting: waiting.length,
+          tunnel: session.tunnelState,
+        }
+      : null,
+    projects: loadProjects()
+      .sort((a, b) => b.lastUsed - a.lastUsed)
+      .map((p) => ({ ...p, exists: fs.existsSync(p.path) })),
+    canPickFolder: isWin,
+  };
+}
+
+async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pathname: string) {
+  // The custom header forces a CORS preflight (which we never approve), so other websites can't call this.
+  if (!isLauncherRequest(req) || req.headers["x-codeshare"] !== "1") return json(res, 403, { error: "Forbidden" });
+
+  const route = `${req.method} ${pathname}`;
+  if (route === "GET /api/state") return json(res, 200, launcherState());
+
+  if (req.method !== "POST") return json(res, 405, { error: "Method not allowed" });
+  const body = await readJson(req).catch(() => null);
+  if (!body) return json(res, 400, { error: "Bad request" });
+
+  switch (route) {
+    case "POST /api/start": {
+      if (typeof body.path !== "string" || !body.path.trim()) return json(res, 400, { error: "Choose a folder first" });
+      const error = startSession(body.path.trim(), !!body.tunnel);
+      if (error) return json(res, 409, { error });
+      return json(res, 200, { hostLink: links().host, state: launcherState() });
+    }
+    case "POST /api/stop":
+      endSession();
+      return json(res, 200, launcherState());
+    case "POST /api/projects/remove": {
+      if (typeof body.path !== "string") return json(res, 400, { error: "Missing path" });
+      saveProjects(loadProjects().filter((p) => !samePath(p.path, body.path)));
+      return json(res, 200, launcherState());
+    }
+    case "POST /api/pick-folder": {
+      if (!isWin) return json(res, 501, { error: "The folder picker is only available on Windows" });
+      if (picking) return json(res, 409, { error: "A folder picker is already open" });
+      picking = true;
+      try {
+        return json(res, 200, { path: await pickFolder() });
+      } finally {
+        picking = false;
+      }
+    }
+  }
+  return json(res, 404, { error: "Not found" });
+}
+
 const server = http.createServer(async (req, res) => {
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
+
+  if (pathname.startsWith("/api/")) {
+    try {
+      await handleApi(req, res, pathname);
+    } catch (err) {
+      json(res, 500, { error: (err as Error).message });
+    }
+    return;
+  }
+
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405).end();
     return;
   }
-  const pathname = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
-  const file = path.join(publicDir, pathname === "/" ? "index.html" : pathname);
+  if (pathname === "/launcher" && !isLauncherRequest(req)) {
+    res.writeHead(404).end("Not found");
+    return;
+  }
+  const file = path.join(publicDir, pathname === "/" ? "index.html" : pathname === "/launcher" ? "launcher.html" : pathname);
   if (!isInside(publicDir, file)) {
     res.writeHead(404).end();
     return;
@@ -540,11 +918,29 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// ---------- websocket ----------
+
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 8 * 1024 * 1024 });
 
+// Heartbeat: drop connections that stop answering pings (closed laptop, lost Wi-Fi, a page
+// the browser kept alive in the background) so they don't linger in the people list.
+const alive = new WeakSet<WebSocket>();
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!alive.has(ws)) {
+      ws.terminate();
+      continue;
+    }
+    alive.delete(ws);
+    ws.ping();
+  }
+}, 15_000).unref();
+
 wss.on("connection", (ws, req) => {
+  alive.add(ws);
+  ws.on("pong", () => alive.add(ws));
   const remote = req.socket.remoteAddress ?? "?";
-  const viaTunnel = (remote === "127.0.0.1" || remote === "::1") && req.headers["cf-connecting-ip"];
+  const viaTunnel = isLoopback(remote) && !!req.headers["cf-connecting-ip"];
   const addr = String(viaTunnel ? req.headers["cf-connecting-ip"] : remote).replace(/^::ffff:/, "");
   const g: Guest = {
     id: nextGuestId++,
@@ -573,19 +969,18 @@ wss.on("connection", (ws, req) => {
       greeted = true;
       clearTimeout(helloTimeout);
       g.name = sanitizeName(msg.name);
-      const isLocal = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-      if (secretMatches(msg.secret, hostSecret) && isLocal && !viaTunnel) {
+      if (!session) {
+        send(g, { t: "denied", reason: "Nobody is sharing right now. Ask the host for a new link." });
+        ws.close(1000, "No session");
+      } else if (secretMatches(msg.secret, hostSecret) && isLoopback(remote) && !viaTunnel) {
         g.isHost = true;
         guests.add(g);
         approve(g, "full");
       } else if (secretMatches(msg.secret, guestSecret)) {
         guests.add(g);
-        send(g, { t: "waiting" });
-        log(`  ${g.name} is waiting for approval...`);
-        pendingApprovals.push(g);
-        askNext();
+        requestApproval(g);
       } else {
-        send(g, { t: "denied", reason: "Invalid or expired link" });
+        send(g, { t: "denied", reason: "This link is invalid or has expired. Ask the host for a new one." });
         ws.close(1008, "Invalid link");
       }
       return;
@@ -598,6 +993,18 @@ wss.on("connection", (ws, req) => {
   ws.on("close", () => {
     clearTimeout(helloTimeout);
     if (!guests.delete(g)) return;
+    const i = waiting.indexOf(g);
+    if (i !== -1) {
+      // Gave up waiting: withdraw the request everywhere.
+      waiting.splice(i, 1);
+      broadcast({ t: "join-resolved", id: g.id }, (h) => h.isHost);
+      if (asking?.g === g) {
+        asking.ac.abort();
+        asking = null;
+        console.log(`(${g.name} stopped waiting)`);
+        askNext();
+      }
+    }
     if (g.role) {
       log(`  ${g.name} left.`);
       broadcast({ t: "people", people: people() });
@@ -606,73 +1013,21 @@ wss.on("connection", (ws, req) => {
   });
 });
 
-// ---------- tunnel ----------
-
-let tunnel: ChildProcess | undefined;
-
-function startTunnel() {
-  log("  Public:  starting Cloudflare tunnel...");
-  tunnel = spawn("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://localhost:${port}`], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let found = false;
-  const onData = (buf: Buffer) => {
-    const m = buf.toString().match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
-    if (m && !found) {
-      found = true;
-      log(`  \x1b[1mPublic:  ${m[0]}/#${guestSecret}\x1b[0m  <- send this to friends anywhere`);
-    }
-  };
-  tunnel.stdout?.on("data", onData);
-  tunnel.stderr?.on("data", onData);
-  tunnel.on("error", () => {
-    log("  \x1b[33mcloudflared isn't installed, so there's no public link.\x1b[0m");
-    log("  Install it with:  winget install --id Cloudflare.cloudflared   (then open a new terminal)");
-  });
-  tunnel.on("exit", (code) => {
-    if (!shuttingDown && found) log(`  Tunnel stopped (exit ${code}).`);
-  });
-}
-
 // ---------- startup + shutdown ----------
 
-// Adapters friends can't reach: VMs, WSL, Bluetooth, VPN shims.
-const VIRTUAL_ADAPTER = /vEthernet|WSL|Hyper-V|VirtualBox|VMware|Bluetooth|Loopback|OpenVPN|Npcap|docker/i;
-
-function lanAddresses(): { ip: string; label: string }[] {
-  const found: { ip: string; label: string }[] = [];
-  for (const [name, infos] of Object.entries(os.networkInterfaces())) {
-    for (const i of infos ?? []) {
-      if (i.family !== "IPv4" || i.internal) continue;
-      if (i.address.startsWith("169.254.")) continue; // link-local: adapter isn't actually connected
-      if (i.address.startsWith("192.168.56.")) continue; // VirtualBox host-only default
-      if (VIRTUAL_ADAPTER.test(name)) continue;
-      found.push({ ip: i.address, label: /tailscale/i.test(name) ? "Tailscale" : "Network" });
-    }
-  }
-  return found;
+function openBrowser(url: string) {
+  if (values["no-open"]) return;
+  const [cmd, args] = isWin
+    ? ["cmd", ["/c", "start", "", url]]
+    : [process.platform === "darwin" ? "open" : "xdg-open", [url]];
+  spawn(cmd, args as string[], { stdio: "ignore", detached: true, windowsHide: true }).on("error", () => {}).unref();
 }
 
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log("\nStopping session...");
-  for (const fd of loadedDocs) {
-    if (fd.writeTimer) {
-      try {
-        flushWrite(fd);
-      } catch {
-        // best effort
-      }
-    }
-  }
-  for (const g of guests) g.ws.close(1001, "Host ended the session");
-  try {
-    term.kill();
-  } catch {
-    // already gone
-  }
-  tunnel?.kill();
+  console.log("\nQuitting codeshare...");
+  endSession();
   server.close();
   rl.close();
   setTimeout(() => process.exit(0), 200);
@@ -686,21 +1041,40 @@ rl.on("close", () => {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
+let initialFolder: string | null = null;
+if (positionals[0]) {
+  initialFolder = resolveFolderArg(positionals[0]);
+  if (!initialFolder) {
+    const names = loadProjects().map((p) => p.name);
+    console.error(`"${positionals[0]}" isn't a folder or a saved project.`);
+    if (names.length) console.error(`Saved projects: ${names.join(", ")}`);
+    process.exit(1);
+  }
+}
+
 server.on("error", (err: NodeJS.ErrnoException) => {
-  console.error(err.code === "EADDRINUSE" ? `Port ${port} is in use. Try --port ${port + 1}` : err.message);
+  console.error(
+    err.code === "EADDRINUSE"
+      ? `Port ${port} is in use. Is codeshare already running? Open http://localhost:${port}/launcher, or use --port ${port + 1}`
+      : err.message,
+  );
   process.exit(1);
 });
 
 server.listen(port, "0.0.0.0", () => {
-  startShell();
-  watchFolder();
-  console.log(`\n\x1b[1mcodeshare\x1b[0m is sharing \x1b[36m${root}\x1b[0m\n`);
-  console.log(`  You:     http://localhost:${port}/#${hostSecret}   (host link, don't share)`);
-  const lan = lanAddresses();
-  for (const { ip, label } of lan) console.log(`  ${`${label}:`.padEnd(9)}http://${ip}:${port}/#${guestSecret}   <- friends on the same ${label === "Tailscale" ? "tailnet" : "Wi-Fi"}`);
-  if (!lan.length) console.log(`  Network: no Wi-Fi/Ethernet connection found`);
-  if (values.tunnel) startTunnel();
-  else console.log(`  Public:  run with --tunnel to get a link for friends outside your network`);
-  console.log(`\n  Guests need your approval to join. "Full" access means they can run any command as you.`);
-  console.log(`  Press Ctrl+C to end the session.\n`);
+  const launcherUrl = `http://localhost:${port}/launcher`;
+  if (initialFolder) {
+    const error = startSession(initialFolder, values.tunnel);
+    if (error) {
+      console.error(error);
+      process.exit(1);
+    }
+    console.log(`  Launcher: ${launcherUrl}\n`);
+    openBrowser(links().host);
+  } else {
+    console.log(`\n\x1b[1mcodeshare\x1b[0m is running.\n`);
+    console.log(`  Launcher: ${launcherUrl}   <- pick a folder to share`);
+    console.log(`  Press Ctrl+C to quit.\n`);
+    openBrowser(launcherUrl);
+  }
 });
