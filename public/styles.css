@@ -204,6 +204,8 @@ html, body {
   color: var(--text-dim);
 }
 .panel-title .small { text-transform: none; letter-spacing: 0; font-weight: 500; }
+.panel-title .panel-action { margin-right: -8px; padding: 2px 8px; text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--text-dim); border-color: transparent; }
+.panel-title .panel-action:hover { color: var(--text); background: var(--bg-hover); }
 
 .tree { overflow: auto; flex: 1; padding: 0 6px 12px; font-size: 13px; }
 .tree-row {
@@ -292,6 +294,8 @@ html, body {
 .editor .cm-editor.cm-focused { outline: none; }
 .editor .cm-scroller { font-family: var(--mono); font-size: 13.5px; line-height: 1.6; }
 .editor .cm-gutters { background: var(--bg); border-right: 1px solid var(--border); }
+
+.board-host { position: absolute; inset: 0; }
 
 .empty {
   position: absolute;

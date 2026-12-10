@@ -15,6 +15,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import pty from "node-pty";
 import type { IPty } from "node-pty";
 import * as Y from "yjs";
+import { boardToJSON, isBoardFile, loadBoardJSON } from "codeshare-whiteboard/server";
 
 // ---------- config ----------
 
@@ -71,7 +72,7 @@ interface FileDoc {
   key: string;
   abs: string;
   doc: Y.Doc;
-  text: Y.Text;
+  text: Y.Text | null; // null for whiteboards, whose content lives under the "whiteboard" map
   eol: string;
   lastDisk: string; // normalized content we last read from / wrote to disk
   writeTimer?: NodeJS.Timeout;
@@ -378,7 +379,9 @@ async function listDir(rel: unknown) {
 function flushWrite(fd: FileDoc) {
   clearTimeout(fd.writeTimer);
   fd.writeTimer = undefined;
-  const content = fd.text.toString();
+  const content = fd.text ? fd.text.toString() : boardToJSON(fd.doc);
+  // Never write a file we'd refuse to open again.
+  if (Buffer.byteLength(content) > MAX_FILE_BYTES) throw new Error("over 1 MB, not saved. Erase something to save again");
   fd.lastDisk = content;
   fs.writeFileSync(fd.abs, fd.eol === "\n" ? content : content.replace(/\n/g, fd.eol));
 }
@@ -400,7 +403,9 @@ function scheduleWrite(fd: FileDoc) {
     try {
       flushWrite(fd);
     } catch (err) {
-      log(`  Failed to save ${fd.key}: ${(err as Error).message}`);
+      const message = `Failed to save ${fd.key}: ${(err as Error).message}`;
+      log(`  ${message}`);
+      broadcast({ t: "save-error", path: fd.key, message }, (g) => g.open.has(fd.key));
     }
   }, 250);
 }
@@ -416,8 +421,12 @@ async function loadDoc(abs: string, key: string): Promise<FileDoc | string> {
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
   const content = raw.replace(/\r\n/g, "\n");
   const doc = new Y.Doc();
-  const text = doc.getText("content");
-  text.insert(0, content);
+  let text: Y.Text | null = null;
+  if (isBoardFile(abs)) loadBoardJSON(doc, content); // validates; "" or junk gives an empty board
+  else {
+    text = doc.getText("content");
+    text.insert(0, content);
+  }
   const fd: FileDoc = { key, abs, doc, text, eol, lastDisk: content };
 
   doc.on("update", (update: Uint8Array, origin: unknown) => {
@@ -452,7 +461,13 @@ async function reloadFromDisk(key: string) {
   const next = raw.replace(/\r\n/g, "\n");
   if (next === fd.lastDisk) return; // our own write echoing back
   fd.lastDisk = next;
-  const cur = fd.text.toString();
+  const text = fd.text;
+  if (!text) {
+    // Whiteboards are replaced whole; the "disk" origin keeps this from being written straight back.
+    fd.doc.transact(() => loadBoardJSON(fd.doc, next), "disk");
+    return;
+  }
+  const cur = text.toString();
   if (cur === next) return;
 
   // Replace only the changed middle section so remote cursors stay put.
@@ -465,8 +480,8 @@ async function reloadFromDisk(key: string) {
     endNext--;
   }
   fd.doc.transact(() => {
-    if (endCur > start) fd.text.delete(start, endCur - start);
-    if (endNext > start) fd.text.insert(start, next.slice(start, endNext));
+    if (endCur > start) text.delete(start, endCur - start);
+    if (endNext > start) text.insert(start, next.slice(start, endNext));
   }, "disk");
 }
 
@@ -492,6 +507,21 @@ function watchFolder(): fs.FSWatcher | undefined {
     log(`  File watching unavailable: ${(err as Error).message}`);
     return undefined;
   }
+}
+
+/** Creates untitled.board (or untitled-2.board, …) in the shared folder's root and returns its key. */
+async function createBoard(): Promise<string | null> {
+  const empty = boardToJSON(new Y.Doc());
+  for (let n = 1; n < 100; n++) {
+    const name = n === 1 ? "untitled.board" : `untitled-${n}.board`;
+    try {
+      await fsp.writeFile(path.join(root, name), empty, { flag: "wx" }); // wx: never overwrite
+      return name;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") return null;
+    }
+  }
+  return null;
 }
 
 // ---------- tunnel ----------
@@ -720,6 +750,13 @@ async function handleMessage(g: Guest, msg: any) {
       if (typeof msg.path !== "string" || !g.open.has(msg.path) || typeof msg.update !== "string") return;
       broadcast({ t: "awareness", path: msg.path, update: msg.update }, (o) => o !== g && o.open.has(msg.path));
       break;
+    case "create-board": {
+      if (!canEdit) return;
+      const created = await createBoard();
+      if (created) send(g, { t: "board-created", path: created });
+      else send(g, { t: "open-error", path: "untitled.board", message: "Couldn't create the whiteboard" });
+      break;
+    }
     case "term-input":
       if (g.role === "full" && typeof msg.data === "string") term?.write(msg.data);
       break;

@@ -13,17 +13,22 @@ import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate, removeAwareness
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { isBoardFile, mountWhiteboard, type WhiteboardHandle } from "codeshare-whiteboard";
+import "codeshare-whiteboard/style.css";
 
 type Role = "read" | "edit" | "full";
 interface Person { id: number; name: string; color: string; role: Role; isHost: boolean }
 interface OpenFile {
   path: string;
   doc: Y.Doc;
-  text: Y.Text;
   awareness: Awareness;
-  undo: Y.UndoManager;
-  lang: Extension;
   tab: HTMLElement;
+  // Text files (CodeMirror)
+  text: Y.Text | null;
+  undo: Y.UndoManager | null;
+  lang: Extension;
+  // Whiteboards (.board): each keeps its own container so its view and undo history survive tab switches
+  board: { el: HTMLElement; handle: WhiteboardHandle | null } | null;
 }
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -42,6 +47,7 @@ const expanded = new Set<string>([""]);
 let term: Terminal;
 let fit: FitAddon;
 let running = false;
+const saveErrorAt = new Map<string, number>();
 
 const canEdit = () => role === "edit" || role === "full";
 
@@ -82,6 +88,7 @@ const EXT_COLORS: Record<string, string> = {
   py: "#3776ab", html: "#e34c26", css: "#563d7c", scss: "#c6538c", md: "#8b92a5", rs: "#dea584",
   go: "#00add8", java: "#b07219", c: "#555555", cpp: "#f34b7d", h: "#555555", cs: "#178600",
   rb: "#cc342d", php: "#4f5d95", sh: "#89e051", yml: "#cb171e", yaml: "#cb171e", toml: "#9c4221",
+  board: "#7c5cff",
 };
 
 function fileIcon(name: string) {
@@ -198,6 +205,16 @@ function connect(name: string) {
       case "open-error":
         toast(`Can't open ${msg.path}: ${msg.message}`, "error");
         break;
+      case "board-created":
+        openFile(msg.path);
+        break;
+      case "save-error": {
+        // Saves retry on every edit, so don't repeat the same warning more than every 10 s.
+        const now = Date.now();
+        if (now - (saveErrorAt.get(msg.path) ?? 0) > 10_000) toast(msg.message, "error");
+        saveErrorAt.set(msg.path, now);
+        break;
+      }
       case "run-error":
         toast(msg.message, "error");
         break;
@@ -229,7 +246,9 @@ function connect(name: string) {
     $("host-controls").hidden = true;
     $("invite-pop").hidden = true;
     $("requests").replaceChildren();
+    $("new-board-btn").hidden = true;
     role = "read";
+    for (const f of files.values()) f.board?.handle?.setReadOnly(true);
     if (activePath) activate(activePath); // rebuild as read-only
     term.options.disableStdin = true;
     updateRunButtons();
@@ -252,6 +271,8 @@ function startWorkspace(rootName: string) {
   setupSplitter();
   $("run-btn").onclick = runActive;
   $("stop-btn").onclick = () => role === "full" && send({ t: "stop" });
+  $("new-board-btn").hidden = !canEdit();
+  $("new-board-btn").onclick = () => canEdit() && send({ t: "create-board" });
   updateRunButtons();
   if (me.isHost) setupHostControls();
   send({ t: "ls", path: "" });
@@ -466,7 +487,8 @@ function onDocState(path: string, update: Uint8Array) {
 
   const doc = new Y.Doc();
   Y.applyUpdate(doc, update, "remote");
-  const text = doc.getText("content");
+  const isBoard = isBoardFile(path);
+  const text = isBoard ? null : doc.getText("content");
   doc.on("update", (u: Uint8Array, origin: unknown) => {
     if (origin !== "remote") send({ t: "doc-update", path, update: toB64(u) });
   });
@@ -493,10 +515,17 @@ function onDocState(path: string, update: Uint8Array) {
   tab.onauxclick = (e) => e.button === 1 && closeFile(path);
   $("tabs").append(tab);
 
-  const file: OpenFile = { path, doc, text, awareness, undo: new Y.UndoManager(text), lang: [], tab };
+  const file: OpenFile = {
+    path, doc, awareness, tab,
+    text,
+    undo: text && new Y.UndoManager(text),
+    lang: [],
+    board: isBoard ? { el: el("div", "board-host"), handle: null } : null,
+  };
   files.set(path, file);
+  if (file.board) $("editor").append(file.board.el);
 
-  LanguageDescription.matchFilename(languages, name)
+  if (text) LanguageDescription.matchFilename(languages, name)
     ?.load()
     .then((support) => {
       file.lang = support;
@@ -514,11 +543,11 @@ const editorTheme = EditorView.theme({
   ".cm-activeLineGutter": { backgroundColor: "#ffffff08" },
 });
 
-function buildState(file: OpenFile) {
+function buildState(file: OpenFile, text: Y.Text) {
   // A fresh state per activation: inactive tabs keep receiving updates in their Y.Doc,
   // so the CodeMirror doc is always rebuilt from the current Y.Text.
   return EditorState.create({
-    doc: file.text.toString(),
+    doc: text.toString(),
     extensions: [
       basicSetup,
       Prec.highest(keymap.of([{ key: "Mod-Enter", run: () => (runActive(), true) }])),
@@ -528,7 +557,7 @@ function buildState(file: OpenFile) {
       langCompartment.of(file.lang),
       EditorState.readOnly.of(!canEdit()),
       EditorView.editable.of(canEdit()),
-      yCollab(file.text, file.awareness, { undoManager: file.undo }),
+      yCollab(text, file.awareness, { undoManager: file.undo ?? false }),
     ],
   });
 }
@@ -538,11 +567,26 @@ function activate(path: string) {
   if (!file) return;
   activePath = path;
   for (const f of files.values()) f.tab.classList.toggle("active", f === file);
+  for (const f of files.values()) if (f.board) f.board.el.hidden = f !== file;
   $("empty").hidden = true;
-  $("run-actions").hidden = false;
-  if (view) view.setState(buildState(file));
-  else view = new EditorView({ state: buildState(file), parent: $("editor") });
-  view.focus();
+  $("run-actions").hidden = !!file.board;
+  if (file.board) {
+    if (view) view.dom.hidden = true;
+    // Mount on first show, once the container has a size to fit the board's content to.
+    file.board.handle ??= mountWhiteboard(file.board.el, {
+      doc: file.doc,
+      awareness: file.awareness,
+      user: { id: me.id, name: me.name, color: me.color },
+      readOnly: !canEdit(),
+    });
+    file.board.handle.focus();
+  } else if (file.text) {
+    const state = buildState(file, file.text);
+    if (view) view.setState(state);
+    else view = new EditorView({ state, parent: $("editor") });
+    view.dom.hidden = false;
+    view.focus();
+  }
   file.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
   highlightActiveRow();
 }
@@ -551,9 +595,11 @@ function closeFile(path: string) {
   const file = files.get(path);
   if (!file) return;
   send({ t: "close", path });
+  file.board?.handle?.destroy(); // clears its cursor fields before we drop our awareness state
+  file.board?.el.remove();
   removeAwarenessStates(file.awareness, [file.doc.clientID], "local");
   file.awareness.destroy();
-  file.undo.destroy();
+  file.undo?.destroy();
   file.doc.destroy();
   file.tab.remove();
   files.delete(path);

@@ -49,6 +49,12 @@ Open a file and click **▶ Run**, or press **Ctrl+Enter** in the editor. The fi
 
 The language itself must be installed on the host's machine. For anything else, type the command in the terminal.
 
+## Whiteboards
+
+Click **＋ Whiteboard** in the explorer to create `untitled.board` in the shared folder. Any `.board` file opens as a shared whiteboard instead of the code editor. You get a pencil, highlighter, eraser, shapes, text, sticky notes, undo, and live cursors. Read-only guests can pan, zoom and watch. Boards save to disk like any other file (up to 1 MB, roughly 2,000+ strokes).
+
+The whiteboard is a separate package ([Edison611/whiteboard](https://github.com/Edison611/whiteboard)), packed into `vendor/` so `npm install` works without it. After changing the whiteboard, with its repo cloned next to this one as `../whiteboard`, run `npm run update-whiteboard`, then `npm run build`.
+
 ## How it works
 
 - `src/host.ts`: an HTTP + WebSocket server. It serves the launcher (localhost only), approves guests, runs one shared shell (`node-pty`), keeps a Yjs document per open file, saves edits to disk, and pulls in changes you make in your own editor.
