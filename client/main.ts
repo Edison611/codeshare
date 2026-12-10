@@ -91,10 +91,14 @@ const EXT_COLORS: Record<string, string> = {
   board: "#7c5cff",
 };
 
-function fileIcon(name: string) {
+function extColor(name: string) {
   const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+  return EXT_COLORS[ext] ?? "#6b7280";
+}
+
+function fileIcon(name: string) {
   const i = el("span", "icon");
-  i.style.background = EXT_COLORS[ext] ?? "#6b7280";
+  i.style.background = extColor(name);
   return i;
 }
 
@@ -178,7 +182,17 @@ function connect(name: string) {
         renderDir(msg.path, msg.entries);
         break;
       case "tree-changed":
-        for (const p of expanded) send({ t: "ls", path: p });
+        refreshTree();
+        break;
+      case "created":
+        revealInTree(msg.path, msg.dir);
+        if (!msg.dir) openFile(msg.path);
+        break;
+      case "renamed":
+        onRenamed(msg.from, msg.to);
+        break;
+      case "fs-error":
+        toast(msg.message, "error");
         break;
       case "doc-state":
         onDocState(msg.path, fromB64(msg.update));
@@ -203,6 +217,8 @@ function connect(name: string) {
         }
         break;
       case "open-error":
+        reopening.get(msg.path)?.placeholder.remove();
+        reopening.delete(msg.path);
         toast(`Can't open ${msg.path}: ${msg.message}`, "error");
         break;
       case "board-created":
@@ -248,6 +264,8 @@ function connect(name: string) {
     $("requests").replaceChildren();
     $("new-board-btn").hidden = true;
     role = "read";
+    hideMenu();
+    finishTreeEdit(false);
     for (const f of files.values()) f.board?.handle?.setReadOnly(true);
     if (activePath) activate(activePath); // rebuild as read-only
     term.options.disableStdin = true;
@@ -274,6 +292,7 @@ function startWorkspace(rootName: string) {
   $("new-board-btn").hidden = !canEdit();
   $("new-board-btn").onclick = () => canEdit() && send({ t: "create-board" });
   updateRunButtons();
+  setupTreeMenu();
   if (me.isHost) setupHostControls();
   send({ t: "ls", path: "" });
 }
@@ -423,24 +442,41 @@ function dirContainer(path: string): HTMLElement | null {
   return path === "" ? $("tree") : document.querySelector(`[data-children="${CSS.escape(path)}"]`);
 }
 
+const depthOf = (dirPath: string) => (dirPath === "" ? 0 : dirPath.split("/").length);
+const parentOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const rowFor = (path: string) => document.querySelector<HTMLElement>(`.tree-row[data-path="${CSS.escape(path)}"]`);
+
+function refreshTree() {
+  for (const p of expanded) send({ t: "ls", path: p });
+}
+
 function renderDir(dirPath: string, entries: { name: string; dir: boolean }[]) {
   const box = dirContainer(dirPath);
   if (!box) return;
-  const depth = dirPath === "" ? 0 : dirPath.split("/").length;
+  const depth = depthOf(dirPath);
 
-  if (!entries.length) {
-    box.replaceChildren(el("div", "tree-empty", "empty"));
-    (box.firstChild as HTMLElement).style.paddingLeft = `${depth * 14 + 26}px`;
+  // Re-rendering a folder above an open name box would destroy it, so catch up once it closes.
+  const edit = treeEdit;
+  if (edit && dirPath !== edit.dir && (dirPath === "" || edit.dir.startsWith(`${dirPath}/`))) {
+    treeStale = true;
     return;
   }
+  const keep = edit?.dir === dirPath ? edit : null;
+  const selection = keep && [keep.input.selectionStart, keep.input.selectionEnd];
+  if (keep) keep.moving = true; // detaching the input blurs it, which would otherwise commit
 
-  box.replaceChildren(
+  if (!entries.length) {
+    const empty = el("div", "tree-empty", "empty");
+    empty.style.paddingLeft = `${depth * 14 + 26}px`;
+    box.replaceChildren(empty);
+  } else box.replaceChildren(
     ...entries.map(({ name, dir }) => {
       const full = dirPath ? `${dirPath}/${name}` : name;
       const wrap = el("div");
       const row = el("div", "tree-row");
       row.style.paddingLeft = `${depth * 14 + 6}px`;
       row.dataset.path = full;
+      if (dir) row.dataset.dir = "1";
       row.append(el("span", "chev", dir ? "▶" : ""), dir ? el("span", "icon folder") : fileIcon(name), el("span", "label", name));
       wrap.append(row);
 
@@ -452,15 +488,7 @@ function renderDir(dirPath: string, entries: { name: string; dir: boolean }[]) {
           row.classList.add("open");
           send({ t: "ls", path: full });
         } else children.hidden = true;
-        row.onclick = () => {
-          const open = !expanded.has(full);
-          row.classList.toggle("open", open);
-          children.hidden = !open;
-          if (open) {
-            expanded.add(full);
-            send({ t: "ls", path: full });
-          } else expanded.delete(full);
-        };
+        row.onclick = () => setExpanded(full, !expanded.has(full));
       } else {
         if (full === activePath) row.classList.add("active");
         row.onclick = () => openFile(full);
@@ -468,6 +496,240 @@ function renderDir(dirPath: string, entries: { name: string; dir: boolean }[]) {
       return wrap;
     }),
   );
+
+  if (keep) {
+    if (keep.kind === "create") placeCreateRow(box, keep);
+    else {
+      const row = rowFor(keep.path);
+      if (!row) {
+        // Renamed or deleted by someone else while we were typing.
+        treeEdit = null;
+        if (treeStale) {
+          treeStale = false;
+          refreshTree();
+        }
+        return;
+      }
+      attachRenameInput(row, keep);
+    }
+    keep.input.focus();
+    keep.input.setSelectionRange(selection![0], selection![1]);
+    keep.moving = false;
+  }
+}
+
+function setExpanded(path: string, open: boolean) {
+  if (path === "" || expanded.has(path) === open) return;
+  rowFor(path)?.classList.toggle("open", open);
+  const children = dirContainer(path);
+  if (children) children.hidden = !open;
+  if (open) {
+    expanded.add(path);
+    send({ t: "ls", path });
+  } else expanded.delete(path);
+}
+
+/** Expands the folders leading to a new entry (and the entry itself if it's a folder). */
+function revealInTree(path: string, isDir: boolean) {
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length + (isDir ? 1 : 0); i++) setExpanded(parts.slice(0, i).join("/"), true);
+}
+
+// ---------- explorer: context menu ----------
+
+type MenuItem = [label: string, action: () => void] | "-";
+let menuTarget: HTMLElement | null = null;
+
+function setupTreeMenu() {
+  const tree = $("tree");
+  tree.addEventListener("contextmenu", (e) => {
+    if (!canEdit() || (e.target as Element).closest("input")) return; // read-only, or the name box: browser menu
+    e.preventDefault();
+    const row = (e.target as Element).closest<HTMLElement>(".tree-row:not(.editing)");
+    const path = row?.dataset.path;
+    if (!row || path == null) {
+      showMenu(e.clientX, e.clientY, null, [
+        ["New File…", () => startCreate("", false)],
+        ["New Folder…", () => startCreate("", true)],
+      ]);
+      return;
+    }
+    const isDir = row.dataset.dir === "1";
+    const into = isDir ? path : parentOf(path);
+    showMenu(e.clientX, e.clientY, row, [
+      ["New File…", () => startCreate(into, false)],
+      ["New Folder…", () => startCreate(into, true)],
+      "-",
+      ["Rename…", () => startRename(path)],
+    ]);
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (!$("context-menu").contains(e.target as Node)) hideMenu();
+  });
+  document.addEventListener("keydown", (e) => e.key === "Escape" && hideMenu());
+  window.addEventListener("blur", hideMenu);
+  window.addEventListener("resize", hideMenu);
+  tree.addEventListener("scroll", hideMenu);
+}
+
+function showMenu(x: number, y: number, target: HTMLElement | null, items: MenuItem[]) {
+  hideMenu();
+  const menu = $("context-menu");
+  menu.replaceChildren(
+    ...items.map((item) => {
+      if (item === "-") return el("hr");
+      const b = el("button", "", item[0]);
+      b.setAttribute("role", "menuitem");
+      b.onclick = () => {
+        hideMenu();
+        item[1]();
+      };
+      return b;
+    }),
+  );
+  menu.hidden = false;
+  // Keep it on screen near the pointer.
+  menu.style.left = `${Math.min(x, window.innerWidth - menu.offsetWidth - 4)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - menu.offsetHeight - 4)}px`;
+  menuTarget = target;
+  target?.classList.add("menu-target");
+}
+
+function hideMenu() {
+  $("context-menu").hidden = true;
+  menuTarget?.classList.remove("menu-target");
+  menuTarget = null;
+}
+
+// ---------- explorer: inline create + rename ----------
+
+interface TreeEdit {
+  kind: "create" | "rename";
+  dir: string; // folder whose listing holds the name box
+  path: string; // rename: the entry being renamed
+  isDir: boolean;
+  wrap: HTMLElement; // create: the row added to the listing
+  input: HTMLInputElement;
+  moving: boolean;
+}
+let treeEdit: TreeEdit | null = null;
+let treeStale = false;
+
+function treeInput(value: string) {
+  const input = el("input", "tree-input");
+  input.value = value;
+  input.spellcheck = false;
+  input.autocomplete = "off";
+  for (const type of ["click", "dblclick", "mousedown"]) input.addEventListener(type, (e) => e.stopPropagation());
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") finishTreeEdit(true);
+    else if (e.key === "Escape") finishTreeEdit(false);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  input.addEventListener("blur", () => treeEdit?.input === input && !treeEdit.moving && finishTreeEdit(true));
+  return input;
+}
+
+function startCreate(dir: string, isDir: boolean) {
+  finishTreeEdit(false);
+  setExpanded(dir, true);
+  const box = dirContainer(dir);
+  if (!box) return;
+  const input = treeInput("");
+  const icon = isDir ? el("span", "icon folder") : fileIcon("");
+  if (!isDir) input.addEventListener("input", () => (icon.style.background = extColor(input.value)));
+  const row = el("div", "tree-row editing");
+  row.style.paddingLeft = `${depthOf(dir) * 14 + 6}px`;
+  row.append(el("span", "chev", isDir ? "▶" : ""), icon, input);
+  const wrap = el("div");
+  wrap.append(row);
+  treeEdit = { kind: "create", dir, path: "", isDir, wrap, input, moving: false };
+  placeCreateRow(box, treeEdit);
+  wrap.scrollIntoView({ block: "nearest" });
+  input.focus();
+}
+
+/** Like VS Code: new folders go first, new files go after the folders. */
+function placeCreateRow(box: HTMLElement, edit: TreeEdit) {
+  box.querySelector(":scope > .tree-empty")?.remove();
+  const firstFile = [...box.children].find((w) => w !== edit.wrap && (w.firstElementChild as HTMLElement | null)?.dataset.dir !== "1");
+  box.insertBefore(edit.wrap, edit.isDir ? box.firstChild : firstFile ?? null);
+}
+
+function startRename(path: string) {
+  finishTreeEdit(false);
+  const row = rowFor(path);
+  if (!row) return;
+  const name = path.split("/").pop()!;
+  const isDir = row.dataset.dir === "1";
+  const edit: TreeEdit = { kind: "rename", dir: parentOf(path), path, isDir, wrap: row, input: treeInput(name), moving: false };
+  treeEdit = edit;
+  attachRenameInput(row, edit);
+  edit.input.focus();
+  // Select the name without its extension, so typing replaces just that.
+  const dot = name.lastIndexOf(".");
+  edit.input.setSelectionRange(0, !isDir && dot > 0 ? dot : name.length);
+}
+
+function attachRenameInput(row: HTMLElement, edit: TreeEdit) {
+  const label = row.querySelector<HTMLElement>(".label")!;
+  label.hidden = true;
+  label.after(edit.input);
+  row.classList.add("editing");
+  edit.wrap = row;
+}
+
+function finishTreeEdit(commit: boolean) {
+  const edit = treeEdit;
+  if (!edit) return;
+  treeEdit = null;
+  const name = edit.input.value.trim();
+  if (edit.kind === "create") {
+    edit.wrap.remove();
+    if (!commit || !name) send({ t: "ls", path: edit.dir }); // bring back the "empty" placeholder
+  } else {
+    edit.input.remove();
+    edit.wrap.querySelector<HTMLElement>(".label")!.hidden = false;
+    edit.wrap.classList.remove("editing");
+  }
+
+  if (commit && name) {
+    if (edit.kind === "create") send({ t: "create", parent: edit.dir, name, dir: edit.isDir });
+    else if (name !== edit.path.split("/").pop()) send({ t: "rename", path: edit.path, name });
+  }
+  if (treeStale) {
+    treeStale = false;
+    refreshTree();
+  }
+}
+
+// ---------- explorer: renames from anyone ----------
+
+// Tabs being reopened under a new name, keyed by the new path: where the tab goes, and whether to focus it.
+const reopening = new Map<string, { placeholder: HTMLElement; activate: boolean }>();
+
+function onRenamed(from: string, to: string) {
+  const moved = (p: string) => (p === from || p.startsWith(`${from}/`) ? to + p.slice(from.length) : null);
+  for (const p of [...expanded]) {
+    const next = moved(p);
+    if (next == null) continue;
+    expanded.delete(p);
+    expanded.add(next);
+  }
+  // The server dropped the old docs, so reopen each affected tab from disk in the same spot.
+  for (const f of [...files.values()]) {
+    const next = moved(f.path);
+    if (next == null) continue;
+    const placeholder = el("span");
+    placeholder.hidden = true;
+    f.tab.replaceWith(placeholder);
+    reopening.set(next, { placeholder, activate: f.path === activePath });
+    closeFile(f.path);
+    send({ t: "open", path: next });
+  }
 }
 
 function highlightActiveRow() {
@@ -513,7 +775,10 @@ function onDocState(path: string, update: Uint8Array) {
   tab.title = path;
   tab.onclick = () => activate(path);
   tab.onauxclick = (e) => e.button === 1 && closeFile(path);
-  $("tabs").append(tab);
+  const slot = reopening.get(path);
+  reopening.delete(path);
+  if (slot) slot.placeholder.replaceWith(tab);
+  else $("tabs").append(tab);
 
   const file: OpenFile = {
     path, doc, awareness, tab,
@@ -533,7 +798,8 @@ function onDocState(path: string, update: Uint8Array) {
     })
     .catch(() => {});
 
-  activate(path);
+  // A background tab reopened after a rename shouldn't steal focus.
+  if (!slot || slot.activate || !activePath) activate(path);
 }
 
 const editorTheme = EditorView.theme({

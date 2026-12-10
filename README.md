@@ -36,6 +36,10 @@ Sharing opens the workspace with you as host. In the top bar:
 
 Pending edits are saved when a session ends. Ctrl+C in the terminal window quits codeshare.
 
+## Files and folders
+
+Right-click in the explorer for **New File…**, **New Folder…** and **Rename…**, like VS Code. Type the name in the box that appears, then press Enter (or click away) to confirm, or Escape to cancel. A name like `src/utils/helpers.js` creates the folders along the way. When something is renamed, everyone's open tabs follow it to the new name. Read-only guests can't create or rename.
+
 ## Running code
 
 Open a file and click **▶ Run**, or press **Ctrl+Enter** in the editor. The file runs in the shared terminal, so everyone sees the output. While it runs, the button becomes **■ Stop**, which interrupts it (same as Ctrl+C). It switches back to Run when the program finishes. Only people with full access can run code. Unsaved edits are saved before each run.
