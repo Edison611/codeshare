@@ -524,6 +524,93 @@ async function createBoard(): Promise<string | null> {
   return null;
 }
 
+const WIN_BAD_CHARS = /[<>:"|?*]/;
+const WIN_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+
+/** Splits a typed name into path segments ("a/b.txt" creates inside a), or returns why it's not allowed. */
+function parseName(raw: unknown): string[] | string {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!name) return "A name is required";
+  if (name.length > 255) return "That name is too long";
+  const segs = name.split("/");
+  for (const seg of segs) {
+    if (!seg || seg === "." || seg === "..") return `"${name}" isn't a valid name`;
+    if (/[\x00-\x1f\\]/.test(seg)) return `"${name}" contains characters that aren't allowed`;
+    if (isWin && (WIN_BAD_CHARS.test(seg) || WIN_RESERVED.test(seg) || /[. ]$/.test(seg))) {
+      return `"${seg}" isn't a valid name on Windows`;
+    }
+    if (HIDDEN.has(seg)) return `"${seg}" is hidden from codeshare, so it can't be created here`;
+  }
+  return segs;
+}
+
+/** Resolves where a new entry would go inside an existing folder of the shared one. */
+async function resolveNew(parentRel: string, segs: string[]): Promise<{ abs: string; key: string } | string> {
+  const parent = await resolveSafe(parentRel);
+  if (!parent) return "Path not allowed";
+  const abs = path.join(parent.abs, ...segs);
+  // Folders along the way that already exist may be symlinks, so check where they really lead.
+  let existing = path.dirname(abs);
+  while (!fs.existsSync(existing)) existing = path.dirname(existing);
+  if (!isInside(realRoot, await fsp.realpath(existing))) return "Path not allowed";
+  return { abs, key: path.relative(root, abs).split(path.sep).join("/") };
+}
+
+function fsErrorMessage(err: unknown, name: string): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "EEXIST") return `"${name}" already exists`;
+  if (code === "EPERM" || code === "EBUSY" || code === "EACCES") return `"${name}" is in use or locked`;
+  return (err as Error).message;
+}
+
+/** Creates an empty file or folder and returns its key. */
+async function createEntry(parentRel: string, segs: string[], dir: boolean): Promise<string> {
+  const target = await resolveNew(parentRel, segs);
+  if (typeof target === "string") throw new Error(target);
+  try {
+    await fsp.mkdir(path.dirname(target.abs), { recursive: true });
+    if (dir) await fsp.mkdir(target.abs);
+    else await fsp.writeFile(target.abs, isBoardFile(target.abs) ? boardToJSON(new Y.Doc()) : "", { flag: "wx" });
+  } catch (err) {
+    throw new Error(fsErrorMessage(err, segs.join("/")));
+  }
+  return target.key;
+}
+
+/** Renames a file or folder within its folder, closing any live docs under it. Returns [oldKey, newKey]. */
+async function renameEntry(rel: unknown, segs: string[]): Promise<[string, string] | null> {
+  const src = await resolveSafe(rel);
+  if (!src || src.key === "") throw new Error("Path not allowed");
+  const parentKey = src.key.includes("/") ? src.key.slice(0, src.key.lastIndexOf("/")) : "";
+  const dest = await resolveNew(parentKey, segs);
+  if (typeof dest === "string") throw new Error(dest);
+  if (dest.key === src.key) return null;
+  const caseOnly = samePath(src.abs, dest.abs); // "readme.md" -> "README.md" on Windows
+  if (!caseOnly && isInside(src.abs, dest.abs)) throw new Error("Can't move a folder inside itself");
+  const name = segs.join("/");
+  if (!caseOnly && fs.existsSync(dest.abs)) throw new Error(`"${name}" already exists`);
+
+  const affected = (key: string) => key === src.key || key.startsWith(src.key + "/");
+  // Everything below is synchronous, so no edit can land between saving and renaming.
+  try {
+    fs.mkdirSync(path.dirname(dest.abs), { recursive: true });
+    for (const fd of loadedDocs) if (fd.writeTimer && affected(fd.key)) flushWrite(fd);
+    fs.renameSync(src.abs, dest.abs);
+  } catch (err) {
+    throw new Error(fsErrorMessage(err, name));
+  }
+  // Drop the live docs; clients reopen them from disk under the new name.
+  for (const fd of loadedDocs) if (affected(fd.key)) loadedDocs.delete(fd);
+  for (const key of [...docs.keys()]) if (affected(key)) docs.delete(key);
+  for (const [key, timer] of reloadTimers) {
+    if (!affected(key)) continue;
+    clearTimeout(timer);
+    reloadTimers.delete(key);
+  }
+  for (const g of guests) for (const key of [...g.open]) if (affected(key)) g.open.delete(key);
+  return [src.key, dest.key];
+}
+
 // ---------- tunnel ----------
 
 function startTunnel() {
@@ -755,6 +842,35 @@ async function handleMessage(g: Guest, msg: any) {
       const created = await createBoard();
       if (created) send(g, { t: "board-created", path: created });
       else send(g, { t: "open-error", path: "untitled.board", message: "Couldn't create the whiteboard" });
+      break;
+    }
+    case "create": {
+      if (!canEdit) return;
+      const segs = parseName(msg.name);
+      if (typeof segs === "string") return send(g, { t: "fs-error", message: segs });
+      try {
+        const key = await createEntry(typeof msg.parent === "string" ? msg.parent : "", segs, !!msg.dir);
+        send(g, { t: "created", path: key, dir: !!msg.dir });
+        broadcast({ t: "tree-changed" }); // don't wait on the watcher, which may be unavailable
+        log(`  ${g.name} created ${key}${msg.dir ? "/" : ""}`);
+      } catch (err) {
+        send(g, { t: "fs-error", message: `Couldn't create: ${(err as Error).message}` });
+      }
+      break;
+    }
+    case "rename": {
+      if (!canEdit) return;
+      const segs = parseName(msg.name);
+      if (typeof segs === "string") return send(g, { t: "fs-error", message: segs });
+      try {
+        const moved = await renameEntry(msg.path, segs);
+        if (!moved) return;
+        broadcast({ t: "renamed", from: moved[0], to: moved[1] });
+        broadcast({ t: "tree-changed" });
+        log(`  ${g.name} renamed ${moved[0]} to ${moved[1]}`);
+      } catch (err) {
+        send(g, { t: "fs-error", message: `Couldn't rename: ${(err as Error).message}` });
+      }
       break;
     }
     case "term-input":
