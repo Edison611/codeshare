@@ -17,7 +17,7 @@ import { isBoardFile, mountWhiteboard, type WhiteboardHandle } from "codeshare-w
 import "codeshare-whiteboard/style.css";
 
 type Role = "read" | "edit" | "full";
-interface Person { id: number; name: string; color: string; role: Role; isHost: boolean }
+interface Person { id: number; name: string; color: string; role: Role; isHost: boolean; following: number | null }
 interface OpenFile {
   path: string;
   doc: Y.Doc;
@@ -175,6 +175,9 @@ function connect(name: string) {
       case "people":
         renderPeople(msg.people);
         break;
+      case "follow-view":
+        onFollowView(msg.id, msg.path, msg.line);
+        break;
       case "term-output":
         term?.write(msg.data);
         break;
@@ -186,7 +189,7 @@ function connect(name: string) {
         break;
       case "created":
         revealInTree(msg.path, msg.dir);
-        if (!msg.dir) openFile(msg.path);
+        if (!msg.dir) userOpen(msg.path);
         break;
       case "renamed":
         onRenamed(msg.from, msg.to);
@@ -222,7 +225,7 @@ function connect(name: string) {
         toast(`Can't open ${msg.path}: ${msg.message}`, "error");
         break;
       case "board-created":
-        openFile(msg.path);
+        userOpen(msg.path);
         break;
       case "save-error": {
         // Saves retry on every edit, so don't repeat the same warning more than every 10 s.
@@ -264,6 +267,7 @@ function connect(name: string) {
     $("requests").replaceChildren();
     $("new-board-btn").hidden = true;
     role = "read";
+    stopFollowing();
     hideMenu();
     finishTreeEdit(false);
     for (const f of files.values()) f.board?.handle?.setReadOnly(true);
@@ -291,6 +295,7 @@ function startWorkspace(rootName: string) {
   $("stop-btn").onclick = () => role === "full" && send({ t: "stop" });
   $("new-board-btn").hidden = !canEdit();
   $("new-board-btn").onclick = () => canEdit() && send({ t: "create-board" });
+  $("follow-stop").onclick = () => stopFollowing();
   updateRunButtons();
   setupTreeMenu();
   if (me.isHost) setupHostControls();
@@ -425,15 +430,129 @@ function updateRunButtons() {
 }
 
 function renderPeople(list: Person[]) {
+  // Let people know when someone starts watching their screen.
+  const followers = new Set(list.filter((p) => p.following === me.id).map((p) => p.id));
+  for (const p of list) if (followers.has(p.id) && !myFollowers.has(p.id)) toast(`${p.name} is following you`);
+  myFollowers = followers;
+
+  const gone = following != null && !list.some((p) => p.id === following) ? leader() : undefined;
+  peopleList = list;
+  if (gone) stopFollowing(`${gone.name} left, so you stopped following`);
   const box = $("people");
   box.replaceChildren(
     ...list.map((p) => {
-      const a = el("div", `avatar${p.id === me.id ? " me" : ""}`, initials(p.name));
+      const isMe = p.id === me.id;
+      const a = el("div", `avatar${isMe ? " me" : " followable"}${p.id === following ? " followed" : ""}`, initials(p.name));
       a.style.background = p.color;
-      a.title = `${p.name}${p.id === me.id ? " (you)" : ""}${p.isHost ? " · host" : ""} · ${p.role}`;
+      a.style.setProperty("--ring", p.color);
+      const target = p.following != null ? list.find((o) => o.id === p.following) : undefined;
+      const status = target ? ` · following ${target.id === me.id ? "you" : target.name}` : "";
+      const hint = isMe ? "" : p.id === following ? "\nClick to stop following" : "\nClick to follow";
+      a.title = `${p.name}${isMe ? " (you)" : ""}${p.isHost ? " · host" : ""} · ${p.role}${status}${hint}`;
+      if (!isMe) {
+        a.tabIndex = 0;
+        a.setAttribute("role", "button");
+        a.setAttribute("aria-pressed", String(p.id === following));
+        const toggle = () => (p.id === following ? stopFollowing() : follow(p.id));
+        a.onclick = toggle;
+        a.onkeydown = (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggle());
+      }
+      if (followers.has(p.id)) a.append(el("span", "avatar-eye"));
       return a;
     }),
   );
+  renderFollowBar();
+}
+
+// ---------- follow ----------
+
+// Following someone opens whatever file they're on and keeps your editor scrolled to where they are.
+let peopleList: Person[] = [];
+let myFollowers = new Set<number>();
+let following: number | null = null;
+let followView: { path: string | null; line: number } | null = null;
+
+const leader = () => peopleList.find((p) => p.id === following);
+
+function follow(id: number) {
+  if (id === me.id) return;
+  following = id;
+  followView = null;
+  send({ t: "follow", id }); // the server replies with their current view
+  renderPeople(peopleList);
+}
+
+function stopFollowing(reason?: string) {
+  if (following == null) return;
+  following = null;
+  followView = null;
+  send({ t: "follow", id: null });
+  if (reason) toast(reason);
+  renderPeople(peopleList);
+}
+
+function renderFollowBar() {
+  const bar = $("follow-bar");
+  const p = leader();
+  bar.hidden = !p;
+  $("editor").classList.toggle("following", !!p);
+  if (!p) return;
+  bar.style.setProperty("--ring", p.color);
+  $("editor").style.setProperty("--ring", p.color);
+  $("follow-name").textContent = p.name;
+  $("follow-where").textContent = followView?.path ? ` · ${followView.path}` : followView ? " · no file open" : "";
+}
+
+function onFollowView(id: number, path: string | null, line: number) {
+  if (id !== following) return;
+  followView = { path, line };
+  renderFollowBar();
+  if (!path) return;
+  if (files.has(path)) {
+    const switching = activePath !== path;
+    if (switching) activate(path, false);
+    scrollToFollowed(switching);
+  } else if (!reopening.has(path)) send({ t: "open", path }); // onDocState activates it, then scrolls
+}
+
+function isFollowedPath(path: string) {
+  return following != null && followView?.path === path;
+}
+
+function topLine(v: EditorView) {
+  const top = v.scrollDOM.getBoundingClientRect().top;
+  return v.state.doc.lineAt(v.lineBlockAtHeight(top - v.documentTop).from).number;
+}
+
+function scrollToFollowed(force = false) {
+  if (!view || !followView?.path || followView.path !== activePath || !files.get(activePath)?.text) return;
+  const doc = view.state.doc;
+  const line = Math.min(followView.line, doc.lines);
+  // Skipping when already there also keeps two people following each other from looping.
+  if (!force && topLine(view) === line) return;
+  view.dispatch({ effects: EditorView.scrollIntoView(doc.line(line).from, { y: "start" }) });
+}
+
+/** Called when the user picks a file themselves: going somewhere else ends following. */
+function userOpen(path: string) {
+  if (following != null && !isFollowedPath(path)) stopFollowing();
+  openFile(path);
+}
+
+// What I'm looking at, for anyone following me. Throttled since it fires on every scroll.
+let viewTimer: number | undefined;
+let lastView = "";
+function reportView() {
+  if (viewTimer) return;
+  viewTimer = window.setTimeout(() => {
+    viewTimer = undefined;
+    const isText = !!(activePath && files.get(activePath)?.text && view);
+    const next = { path: activePath, line: isText ? topLine(view!) : 1 };
+    const key = JSON.stringify(next);
+    if (key === lastView) return;
+    lastView = key;
+    send({ t: "view", ...next });
+  }, 80);
 }
 
 // ---------- explorer ----------
@@ -491,7 +610,7 @@ function renderDir(dirPath: string, entries: { name: string; dir: boolean }[]) {
         row.onclick = () => setExpanded(full, !expanded.has(full));
       } else {
         if (full === activePath) row.classList.add("active");
-        row.onclick = () => openFile(full);
+        row.onclick = () => userOpen(full);
       }
       return wrap;
     }),
@@ -745,7 +864,7 @@ function openFile(path: string) {
 }
 
 function onDocState(path: string, update: Uint8Array) {
-  if (files.has(path)) return activate(path);
+  if (files.has(path)) return activate(path, !isFollowedPath(path));
 
   const doc = new Y.Doc();
   Y.applyUpdate(doc, update, "remote");
@@ -767,14 +886,18 @@ function onDocState(path: string, update: Uint8Array) {
   const tab = el("div", "tab");
   const close = el("span", "tab-close", "×");
   close.title = "Close";
+  const userClose = () => {
+    if (isFollowedPath(path)) stopFollowing();
+    closeFile(path);
+  };
   close.onclick = (e) => {
     e.stopPropagation();
-    closeFile(path);
+    userClose();
   };
   tab.append(fileIcon(name), el("span", "", name), close);
   tab.title = path;
-  tab.onclick = () => activate(path);
-  tab.onauxclick = (e) => e.button === 1 && closeFile(path);
+  tab.onclick = () => userOpen(path);
+  tab.onauxclick = (e) => e.button === 1 && userClose();
   const slot = reopening.get(path);
   reopening.delete(path);
   if (slot) slot.placeholder.replaceWith(tab);
@@ -798,8 +921,14 @@ function onDocState(path: string, update: Uint8Array) {
     })
     .catch(() => {});
 
-  // A background tab reopened after a rename shouldn't steal focus.
-  if (!slot || slot.activate || !activePath) activate(path);
+  if (isFollowedPath(path)) {
+    // Opened because the person we follow went here: show it without taking keyboard focus.
+    activate(path, false);
+    scrollToFollowed(true);
+  } else if (following != null && followView?.path) {
+    // Reopened after a rename while following someone elsewhere: stay on their file.
+    if (!activePath) activate(path, false);
+  } else if (!slot || slot.activate || !activePath) activate(path); // a background tab reopened after a rename shouldn't steal focus
 }
 
 const editorTheme = EditorView.theme({
@@ -828,7 +957,7 @@ function buildState(file: OpenFile, text: Y.Text) {
   });
 }
 
-function activate(path: string) {
+function activate(path: string, focus = true) {
   const file = files.get(path);
   if (!file) return;
   activePath = path;
@@ -845,16 +974,22 @@ function activate(path: string) {
       user: { id: me.id, name: me.name, color: me.color },
       readOnly: !canEdit(),
     });
-    file.board.handle.focus();
+    if (focus) file.board.handle.focus();
   } else if (file.text) {
     const state = buildState(file, file.text);
     if (view) view.setState(state);
-    else view = new EditorView({ state, parent: $("editor") });
+    else {
+      view = new EditorView({ state, parent: $("editor") });
+      view.scrollDOM.addEventListener("scroll", reportView, { passive: true });
+      // Scrolling yourself means you want to look around on your own.
+      view.scrollDOM.addEventListener("wheel", () => following != null && stopFollowing(), { passive: true });
+    }
     view.dom.hidden = false;
-    view.focus();
+    if (focus) view.focus();
   }
   file.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
   highlightActiveRow();
+  reportView();
 }
 
 function closeFile(path: string) {
@@ -880,6 +1015,7 @@ function closeFile(path: string) {
       $("empty").hidden = false;
       $("run-actions").hidden = true;
       highlightActiveRow();
+      reportView();
     }
   }
 }

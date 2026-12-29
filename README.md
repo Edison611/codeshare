@@ -40,6 +40,10 @@ Pending edits are saved when a session ends. Ctrl+C in the terminal window quits
 
 Right-click in the explorer for **New File…**, **New Folder…** and **Rename…**, like VS Code. Type the name in the box that appears, then press Enter (or click away) to confirm, or Escape to cancel. A name like `src/utils/helpers.js` creates the folders along the way. When something is renamed, everyone's open tabs follow it to the new name. Read-only guests can't create or rename.
 
+## Following someone
+
+Click a person's avatar in the top bar to follow them. Your editor switches to whatever file they have open and stays scrolled to where they are, and a bar in their color shows who you're following. Click their avatar again, or **Stop following**, to stop. Opening a different file yourself, closing their file, or scrolling with the mouse wheel also stops following. You can still type while following. People get a notice when someone starts following them, and a small dot on that person's avatar. On whiteboards, following opens the same board but doesn't sync the pan and zoom.
+
 ## Running code
 
 Open a file and click **▶ Run**, or press **Ctrl+Enter** in the editor. The file runs in the shared terminal, so everyone sees the output. While it runs, the button becomes **■ Stop**, which interrupts it (same as Ctrl+C). It switches back to Run when the program finishes. Only people with full access can run code. Unsaved edits are saved before each run.
