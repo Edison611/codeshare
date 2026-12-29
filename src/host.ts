@@ -66,6 +66,13 @@ interface Guest {
   role: Role | null; // null until approved
   isHost: boolean;
   open: Set<string>; // file keys this guest has open
+  view: View; // what they're looking at, relayed to anyone following them
+  following: number | null; // id of the person whose view they follow
+}
+
+interface View {
+  path: string | null;
+  line: number; // first visible line (1-based) in text files
 }
 
 interface FileDoc {
@@ -215,7 +222,11 @@ async function resolveSafe(rel: unknown): Promise<{ abs: string; key: string } |
 function people() {
   return [...guests]
     .filter((g) => g.role)
-    .map((g) => ({ id: g.id, name: g.name, color: g.color, role: g.role, isHost: g.isHost }));
+    .map((g) => ({ id: g.id, name: g.name, color: g.color, role: g.role, isHost: g.isHost, following: g.following }));
+}
+
+function sendView(to: Guest, of: Guest) {
+  send(to, { t: "follow-view", id: of.id, path: of.view.path, line: of.view.line });
 }
 
 function approve(g: Guest, role: Role) {
@@ -607,7 +618,10 @@ async function renameEntry(rel: unknown, segs: string[]): Promise<[string, strin
     clearTimeout(timer);
     reloadTimers.delete(key);
   }
-  for (const g of guests) for (const key of [...g.open]) if (affected(key)) g.open.delete(key);
+  for (const g of guests) {
+    for (const key of [...g.open]) if (affected(key)) g.open.delete(key);
+    if (g.view.path && affected(g.view.path)) g.view = { path: null, line: 1 }; // they'll report the new name
+  }
   return [src.key, dest.key];
 }
 
@@ -837,6 +851,22 @@ async function handleMessage(g: Guest, msg: any) {
       if (typeof msg.path !== "string" || !g.open.has(msg.path) || typeof msg.update !== "string") return;
       broadcast({ t: "awareness", path: msg.path, update: msg.update }, (o) => o !== g && o.open.has(msg.path));
       break;
+    case "view": {
+      const p = msg.path === null || (typeof msg.path === "string" && g.open.has(msg.path)) ? msg.path : null;
+      const line = Math.max(1, Math.min(10_000_000, Math.floor(Number(msg.line)) || 1));
+      if (p === g.view.path && line === g.view.line) return;
+      g.view = { path: p, line };
+      for (const o of guests) if (o.role && o.following === g.id) sendView(o, g);
+      break;
+    }
+    case "follow": {
+      const target = msg.id === null ? null : [...guests].find((o) => o.id === msg.id && o.role && o !== g);
+      if (target === undefined) return; // unknown or left already
+      g.following = target?.id ?? null;
+      if (target) sendView(g, target);
+      broadcast({ t: "people", people: people() });
+      break;
+    }
     case "create-board": {
       if (!canEdit) return;
       const created = await createBoard();
@@ -1104,6 +1134,8 @@ wss.on("connection", (ws, req) => {
     role: null,
     isHost: false,
     open: new Set(),
+    view: { path: null, line: 1 },
+    following: null,
   };
   let greeted = false;
   const helloTimeout = setTimeout(() => !greeted && ws.close(1008, "No hello"), 10_000);
@@ -1159,6 +1191,7 @@ wss.on("connection", (ws, req) => {
       }
     }
     if (g.role) {
+      for (const o of guests) if (o.following === g.id) o.following = null;
       log(`  ${g.name} left.`);
       broadcast({ t: "people", people: people() });
       broadcast({ t: "peer-left", id: g.id });
